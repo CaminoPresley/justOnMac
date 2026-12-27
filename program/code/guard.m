@@ -194,7 +194,8 @@ static int take_over(unsigned i)
 	if (sigaction(guarded[i], &ours, &replaced) != 0)
 		return -1;
 	// If something changed the handler since it was read, it's put back.
-	if (replaced.sa_sigaction != now.sa_sigaction || replaced.sa_flags != now.sa_flags) {
+	if (replaced.sa_sigaction != now.sa_sigaction || replaced.sa_flags != now.sa_flags ||
+	    memcmp(&replaced.sa_mask, &now.sa_mask, sizeof(now.sa_mask)) != 0) {
 		sigaction(guarded[i], &replaced, NULL);
 		return -1;
 	}
@@ -212,7 +213,8 @@ static void *watch(void *unused)
 {
 	(void)unused;
 	// Wine maps the game's program as the process starts. Give up after ten
-	// minutes, or once another program has been there for 5 seconds.
+	// minutes, or once another program has been there for 5 seconds. The
+	// game's code can still be on its way in, so it's waited for to the end.
 	enum found found = NOTHING, last = NOTHING;
 	int same = 0;
 	for (int tries = 0; tries < 1200; tries++) {
@@ -220,7 +222,7 @@ static void *watch(void *unused)
 		found = find_game();
 		same = found == last ? same + 1 : 0;
 		last = found;
-		if (found == GAME || (found != NOTHING && same >= 10))
+		if (found == GAME || (found == OTHER_PROGRAM && same >= 10))
 			break;
 	}
 	if (found == OTHER_CODE)
