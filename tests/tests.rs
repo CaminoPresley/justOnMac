@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
 use just_on_mac::launcher::{
-    Launch, Waits, block_loader_links, drew_after, ended_well, environment, parse,
-    set_registry_values, shows_crash, tool_folder, vsync_value,
+    ASK_ABOUT_CRASHES, Launch, START, Waits, block_loader_links, drew_after, ended_well,
+    environment, parse, set_registry_values, shows_crash, tool_folder, vsync_value,
 };
 use just_on_mac::*;
 
@@ -2132,10 +2132,44 @@ fn bridgeplays_own_steps_keep_crashed_games_ending() {
             .concat()
     );
     assert_eq!(fs::read(&script).unwrap(), before);
+
+    // If the script no longer changes the setting that way, the log says so.
+    let steps = || fs::read_to_string(data.join("justonmac-launch.log")).unwrap_or_default();
+    assert!(!steps().contains("crash settings weren't found"));
+    write_script(&script, FAKE_BRIDGEPLAY);
+    assert!(launch.copy_bridgeplay().is_some());
+    assert!(steps().contains("crash settings weren't found"));
+}
+
+#[test]
+#[ignore = "reads the installed Bridgeplay; run with: tools/check.sh --ignored"]
+fn knows_the_installed_bridgeplays_script() {
+    let tools = env::home_dir()
+        .unwrap()
+        .join("Library/Application Support/Steam/compatibilitytools.d");
+    let scripts: Vec<_> = names_in(&tools)
+        .into_iter()
+        .filter(|name| name.starts_with("bridgeplay-proton-"))
+        .map(|name| tools.join(name).join("run"))
+        .filter(|script| script.is_file())
+        .collect();
+    if scripts.is_empty() {
+        eprintln!("Bridgeplay isn't installed, so this wasn't checked.");
+    }
+    for path in scripts {
+        let script = fs::read_to_string(&path).unwrap();
+        assert_eq!(script.matches(START).count(), 1, "{path:?}");
+        assert!(script.contains(ASK_ABOUT_CRASHES), "{path:?}");
+    }
 }
 
 const FAULT: &str = "wine: Unhandled page fault on execute access to 3FF0000000000000 at \
                      address 3FF0000000000000 (thread 01b8), starting debugger...";
+
+/// What a script runs to act like Wine's debugger after the game crashes.
+const SAY_THE_GAME_CRASHED: &str = r#"mkdir -p "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/windows/temp"
+        printf '%s\n' 'Threads:' '00000020 (D) S:\Just Cause 3\JustCause3.exe' \
+          > "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/windows/temp/justonmac-crash.txt""#;
 
 /// Where Bridgeplay saves Wine's log.
 fn wine_log(mac: &FakeMac) -> PathBuf {
@@ -2296,8 +2330,8 @@ fn closes_a_crashed_game_that_stays_open() {
         "(exec -a '{game}' '{}' -c 'sleep 4; exit 0')",
         bash.display()
     );
-    // Wine's debugger says that another program crashed, or something couldn't
-    // be loaded. The game goes on.
+    // Wine's debugger says that another program crashed, or hasn't said which
+    // one did, or something couldn't be loaded. The game goes on.
     let output = wine
         .data
         .join("pfx/drive_c/windows/temp/justonmac-crash.txt");
@@ -2305,18 +2339,35 @@ fn closes_a_crashed_game_that_stays_open() {
     let debug = |program: &str| format!("echo '00000020 (D) {program}' > '{}'", output.display());
     let helper = debug(r"C:\windows\system32\helper.exe");
     let missing = "0024:err:module:import_dll Library a.dll not found";
-    for (line, then) in [(FAULT, helper.as_str()), (missing, "true")] {
+    let cut_off = |text: &str| format!("printf '%s' '{text}' > '{}'", output.display());
+    let before_threads = cut_off("Unhandled exception\nBacktrace:\n");
+    let in_line = cut_off(r"00000020 (D) S:\Just Cause 3\JustCause3.exe");
+    let unknown = "it isn't known if it was the game";
+    for (line, then, is_unknown) in [
+        (FAULT, helper.as_str(), false),
+        (missing, "true", false),
+        (FAULT, "true", true),
+        (FAULT, &before_threads, true),
+        (FAULT, &in_line, true),
+    ] {
+        let _ = fs::remove_file(wine.data.join("justonmac-launch.log"));
         let script = format!("echo '{line}' > '{}'; {then}; {short_game}", log.display());
         save_command(&wine.start, &wine.command_with(&script));
-        wine.start.run().unwrap();
-        assert!(!steps().contains("stayed open"), "{line}");
+        assert_eq!(wine.start.run().unwrap(), 0);
+        let steps = steps();
+        assert!(!steps.contains("stayed open"), "{line} {then}");
+        assert!(!steps.contains("stopping"), "{line} {then}");
+        // This is only said once.
+        let times = steps.matches(unknown).count();
+        assert_eq!(times, usize::from(is_unknown), "{line} {then}");
     }
 
-    // The game itself crashed, and nothing closes it.
+    // The game itself crashed, and nothing closes it. The debugger is slow to
+    // say so.
     fs::remove_dir_all(&wine.start.crash_logs).unwrap();
     let game = stuck_program(&bash, game);
     let script = format!(
-        "echo before > '{0}'; sleep 1.5; echo '{FAULT}' >> '{0}'; {1}; ({game})",
+        "echo before > '{0}'; sleep 1.5; echo '{FAULT}' >> '{0}'; (sleep 3; {1}) & ({game})",
         log.display(),
         debug(r"S:\Just Cause 3\JustCause3.exe")
     );
@@ -2324,7 +2375,8 @@ fn closes_a_crashed_game_that_stays_open() {
     let began = std::time::Instant::now();
     assert_ne!(wine.start.run().unwrap(), 0);
     assert!(began.elapsed() < Duration::from_secs(20));
-    assert!(steps().contains("the game crashed but stayed open"));
+    let steps = steps();
+    assert!(steps.contains(unknown) && steps.contains("the game crashed but stayed open"));
     assert_eq!(names_in(&wine.start.crash_logs).len(), 1);
     // Bridgeplay does all of its steps next time.
     assert!(!wine.start.tool.join("launch").exists());
@@ -2348,26 +2400,36 @@ fn closes_wine_if_bridgeplays_script_waits_forever() {
         trap 'touch \"$STEAM_COMPAT_DATA_PATH/asked\"' TERM
         ({}) & game=$!
         echo '{FAULT}' > '{}'
+        {}
         while kill -0 $game 2>/dev/null; do sleep 0.05; done
         echo code=stopped_from_steam > \"$STEAM_COMPAT_DATA_PATH/bridgeplay-last-launch\"
         touch \"$STEAM_COMPAT_DATA_PATH/finished\"
         exit 143",
         stuck_program(&bash, r"C:\games\JustCause3.exe"),
-        wine_log(&mac).display()
+        wine_log(&mac).display(),
+        SAY_THE_GAME_CRASHED
     );
     write_script(&wine.start.bridgeplay.join("run"), &script);
+    assert!(wine.server("-p30"));
 
-    // A game in another prefix, and a program in this one that isn't Wine's.
-    let other = |name: &str, prefix: &Path| {
+    // A game in another prefix, and programs in this one that aren't Wine's.
+    let helper = mac.home.join("wine-helper");
+    fs::copy(&bash, &helper).unwrap();
+    let other = |program: &Path, name: &str, prefix: &Path| {
         Command::new("/bin/bash")
-            .args(["-c", &stuck_program(&bash, name)])
+            .args(["-c", &stuck_program(program, name)])
             .env("WINEPREFIX", prefix)
             .spawn()
             .unwrap()
     };
     let mut others = [
-        other(r"C:\games\JustCause3.exe", Path::new("/games/other/pfx")),
-        other("about-wine", &wine.data.join("pfx")),
+        other(
+            &bash,
+            r"C:\games\JustCause3.exe",
+            Path::new("/games/other/pfx"),
+        ),
+        other(&bash, "about-wine", &wine.data.join("pfx")),
+        other(&helper, "wine-helper", &wine.data.join("pfx")),
     ];
     let began = std::time::Instant::now();
     let code = wine.start.run();
@@ -2381,16 +2443,128 @@ fn closes_wine_if_bridgeplays_script_waits_forever() {
     }
     assert_eq!(code.unwrap(), 143);
     assert!(took < Duration::from_secs(20));
-    assert_eq!(are_open, [true, true]);
+    assert_eq!(are_open, [true, true, true]);
     // The script was asked first, and could finish by itself once Wine closed.
     assert!(wine.data.join("asked").exists() && wine.data.join("finished").exists());
     let steps = fs::read_to_string(wine.data.join("justonmac-launch.log")).unwrap();
     assert!(steps.contains("the game crashed but stayed open"));
-    assert!(steps.contains("Wine didn't close, closing its programs"));
-    assert!(!steps.contains("closing everything"));
+    assert!(steps.contains("Wine didn't close, closed its programs"));
+    assert!(!steps.contains("closed everything"));
     assert_eq!(names_in(&wine.start.crash_logs).len(), 1);
     // This was a crash, so Bridgeplay does all of its steps next time.
     assert!(!wine.data.join("bridgeplay-last-launch").exists());
+}
+
+#[test]
+fn closes_wine_if_bridgeplays_script_waits_after_the_game_crashed() {
+    let mac = FakeMac::new();
+    let mut wine = FakeWine::new(&mac);
+    let bash = visible_bash(&mac);
+    if !shows_environments(&bash) {
+        return;
+    }
+    wine.start.waits.crashed = Duration::from_secs(1);
+    wine.start.waits.closing = Duration::from_secs(1);
+    let steps = || fs::read_to_string(wine.data.join("justonmac-launch.log")).unwrap();
+    let finished = wine.data.join("finished");
+    let log = wine_log(&mac);
+    // Another program could have crashed, so the game goes on until it quits.
+    let quit = format!(
+        "trap 'exit 143' TERM
+        echo '{FAULT}' > '{}'
+        export WINEPREFIX=\"$STEAM_COMPAT_DATA_PATH/pfx\"
+        (exec -a 'C:\\games\\JustCause3.exe' '{}' -c 'sleep 4; exit 0')
+        touch \"$STEAM_COMPAT_DATA_PATH/finished\"",
+        log.display(),
+        bash.display()
+    );
+    let run = wine.start.bridgeplay.join("run");
+    write_script(&run, &quit);
+    assert_eq!(wine.start.run().unwrap(), 0);
+    assert!(finished.exists());
+    assert!(steps().contains("it isn't known if it was the game"));
+    fs::remove_file(&finished).unwrap();
+
+    // The game crashed and closed, but one of Wine's own programs didn't, and
+    // the script waits for it.
+    fs::remove_dir_all(&wine.start.crash_logs).unwrap();
+    let program = mac.home.join("wine64");
+    fs::copy(&bash, &program).unwrap();
+    let hung = format!(
+        "export WINEPREFIX=\"$STEAM_COMPAT_DATA_PATH/pfx\"
+        trap : TERM
+        ({}) & program=$!
+        echo '{FAULT}' > '{}'
+        {SAY_THE_GAME_CRASHED}
+        while kill -0 $program 2>/dev/null; do sleep 0.05; done
+        echo code=stopped_from_steam > \"$STEAM_COMPAT_DATA_PATH/bridgeplay-last-launch\"
+        touch \"$STEAM_COMPAT_DATA_PATH/finished\"
+        exit 5",
+        stuck_program(&program, "wine64"),
+        log.display()
+    );
+    write_script(&run, &hung);
+    assert!(wine.server("-p30"));
+    let began = std::time::Instant::now();
+    assert_eq!(wine.start.run().unwrap(), 5);
+    assert!(began.elapsed() < Duration::from_secs(20));
+    assert!(finished.exists());
+    let steps = steps();
+    assert!(steps.contains("the game crashed, closing Wine"));
+    assert!(steps.contains("Wine didn't close, closed its programs"));
+    assert_eq!(names_in(&wine.start.crash_logs).len(), 1);
+    assert!(!wine.data.join("bridgeplay-last-launch").exists());
+}
+
+#[test]
+fn never_closes_a_new_session_for_a_script_that_waits_forever() {
+    let mac = FakeMac::new();
+    let mut wine = FakeWine::new(&mac);
+    let bash = visible_bash(&mac);
+    if !shows_environments(&bash) {
+        return;
+    }
+    wine.start.waits.crashed = Duration::from_secs(1);
+    wine.start.waits.closing = Duration::from_secs(1);
+    // The game's Wine closes when the script is told to stop, then another
+    // session starts with the same files. The script still doesn't end.
+    let script = format!(
+        "export WINEPREFIX=\"$STEAM_COMPAT_DATA_PATH/pfx\"
+        replace() {{
+          kill -9 $game
+          '{server}' -k
+          '{server}' -p30
+          ({program}) > /dev/null 2>&1 &
+          echo $! > \"$STEAM_COMPAT_DATA_PATH/new\"
+        }}
+        trap replace TERM
+        ({game}) & game=$!
+        echo '{FAULT}' > '{log}'
+        {SAY_THE_GAME_CRASHED}
+        for i in {{1..600}}; do sleep 0.05; done",
+        server = wine.folder.join("server").display(),
+        program = stuck_program(&bash, r"C:\games\new.exe"),
+        game = stuck_program(&bash, r"C:\games\JustCause3.exe"),
+        log = wine_log(&mac).display(),
+    );
+    write_script(&wine.start.bridgeplay.join("run"), &script);
+    assert!(wine.server("-p30"));
+    let began = std::time::Instant::now();
+    let code = wine.start.run();
+    let took = began.elapsed();
+    let new = fs::read_to_string(wine.data.join("new")).unwrap();
+    // This fails if the program has already closed.
+    let closed = Command::new("/bin/kill")
+        .args(["-9", new.trim()])
+        .status()
+        .unwrap();
+    assert!(closed.success() && wine.is_running());
+    // Only the script was closed.
+    assert_eq!(code.unwrap(), 137);
+    assert!(took < Duration::from_secs(20));
+    let steps = fs::read_to_string(wine.data.join("justonmac-launch.log")).unwrap();
+    assert!(steps.contains("Bridgeplay's script didn't end, closing it"));
+    assert!(!steps.contains("closed its programs") && !steps.contains("closed everything"));
 }
 
 #[test]

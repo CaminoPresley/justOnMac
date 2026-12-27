@@ -38,7 +38,7 @@ use crate::{GAME_ID, LAUNCHER_TOOL, Paths, Result, bridgeplay_tool, failed, run,
 /// The part of Bridgeplay's script that starts the game. A copy of the script
 /// also saves this command. If this ever changes, nothing is saved, so every
 /// launch uses Bridgeplay's usual steps.
-const START: &str = "  env -i HOME=\"$HOME\" USER=\"$USER\" LOGNAME=\"$LOGNAME\" SHELL=\"$SHELL\" \
+pub const START: &str = "  env -i HOME=\"$HOME\" USER=\"$USER\" LOGNAME=\"$LOGNAME\" SHELL=\"$SHELL\" \
      TMPDIR=\"$TMPDIR\" \\\n    __CF_USER_TEXT_ENCODING=\"$__CF_USER_TEXT_ENCODING\" \"$@\" \
      >> \"$log\" 2>&1 5>&- &";
 
@@ -57,7 +57,19 @@ const GUARD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guard.dylib"));
 
 /// How Bridgeplay's script turns `Auto` off each time it does its usual steps,
 /// which a copy of the script changes. See `end_crashed_games`.
-const ASK_ABOUT_CRASHES: &str = r#"'"Auto"="0"'"#;
+pub const ASK_ABOUT_CRASHES: &str = r#"'"Auto"="0"'"#;
+
+/// The names of Wine's own programs, including those of Bridgeplay's servers.
+const WINE_PROGRAMS: [&str; 8] = [
+    "wine",
+    "wine64",
+    "wineloader",
+    "wine-preloader",
+    "wine64-preloader",
+    "wineserver",
+    "wineserver-arm64",
+    "wineserver-x86",
+];
 
 /// What Wine runs when a program crashes, written as in Wine's registry files.
 /// The debugger's output from a program with windows, such as the game, doesn't
@@ -209,8 +221,8 @@ pub struct Launch {
 
 /// How long the launcher waits before it closes programs that are stuck.
 pub struct Waits {
-    /// How long a crashed game can stay open. Wine's debugger needs a few
-    /// seconds to write the cause to Wine's log.
+    /// How long a crashed game can stay open after Wine's debugger names it.
+    /// Wine usually closes it straight after that.
     pub crashed: Duration,
     /// How long Bridgeplay's script can take to close Wine.
     pub closing: Duration,
@@ -1083,9 +1095,15 @@ impl Launch {
                 game_pid = None;
                 game_quit = true;
             }
-            let is_stuck = watch.found_stuck_game(self.waits.crashed, || game_pid.is_some());
+            // Once the game has quit, Wine is closed above, whatever ended it.
+            let found = watch.look(self.waits.crashed, || game_pid.is_some());
+            if let Some(found) = found
+                && found != Crash::GameClosed
+            {
+                self.log(found.step());
+            }
+            let is_stuck = found == Some(Crash::GameStuck);
             if is_stuck {
-                self.log("the game crashed but stayed open");
                 crashed = true;
                 self.keep_crash_log(began, false);
             }
@@ -1162,16 +1180,32 @@ impl Launch {
     /// Closes every program in this Wine prefix straight away, for when Wine
     /// can't. Wine's server saves its settings and closes by itself once they've
     /// gone, so it's only closed too if `and_server` is set. Other programs that
-    /// were only given the prefix, such as a script, are left alone.
-    fn kill_wine(&self, and_server: bool) {
-        for (pid, process) in self.wine_processes(r"^[A-Za-z]:\\|wine") {
-            let program = process.path.file_name().unwrap_or_default().as_bytes();
-            let is_wine = program.starts_with(b"wine") || is_windows_path(&process.args);
-            if is_wine && (and_server || !program.starts_with(b"wineserver")) {
-                // SAFETY: this only sends a signal to a process in this prefix.
-                unsafe { kill(pid, SIGKILL) };
-            }
+    /// were only given the prefix, such as a script, are left alone. Does nothing
+    /// if `server` has already closed, as the programs could then belong to
+    /// another session. Returns whether it was still open.
+    fn kill_wine(&self, server: Option<&str>, and_server: bool) -> bool {
+        let mut programs = self.wine_processes(r"^[A-Za-z]:\\|wine");
+        programs.retain(|(_, process)| {
+            let name = process.path.file_name().unwrap_or_default();
+            let is_wine = WINE_PROGRAMS.iter().any(|program| name == *program);
+            (is_wine || is_windows_path(&process.args))
+                && (and_server || !name.as_bytes().starts_with(b"wineserver"))
+        });
+        // Only one server can be open at a time. If it's this one after the
+        // programs were found, they're all from its session.
+        if !self.is_open(server) {
+            return false;
         }
+        for (pid, _) in programs {
+            // SAFETY: this only sends a signal to a process in this prefix.
+            unsafe { kill(pid, SIGKILL) };
+        }
+        true
+    }
+
+    /// Whether `server` is the Wine server that's open now.
+    fn is_open(&self, server: Option<&str>) -> bool {
+        matches!(self.wine_server(), Wine::Open(open) if Some(open.as_str()) == server)
     }
 
     /// Closes the game's Wine, which closes the game and everything else it
@@ -1181,7 +1215,7 @@ impl Launch {
     /// doesn't need to wait for that. Wine's command keeps the lock until it
     /// finishes, even after this exits. Returns whether this started closing it.
     fn close_wine(&self, recorded: &Recorded, server: Option<&str>) -> bool {
-        if !matches!(self.wine_server(), Wine::Open(open) if Some(open.as_str()) == server) {
+        if !self.is_open(server) {
             return false;
         }
         let server = recorded.env.iter().find(|(name, _)| name == "WINESERVER");
@@ -1318,37 +1352,56 @@ impl Launch {
         let mut was_stopped = false;
         let mut watch = CrashWatch::new(self.wine_log_file(), self.debugger_output(), began);
         let mut crashed = false;
-        // When the script was first asked to close the game, and how many of the
-        // steps below have been taken since, if it's stuck.
+        // When the script was first asked to close the game, the Wine server that
+        // was open then, and how many of the steps below have been taken since,
+        // if it's stuck.
         let mut closing = None;
+        let mut server = None;
         let mut forced = 0;
         let status = loop {
-            let is_stuck = watch.found_stuck_game(self.waits.crashed, || {
-                closing.is_none() && !self.game_processes().is_empty()
-            });
-            if is_stuck {
-                self.log("the game crashed but stayed open");
+            let found = if closing.is_none() {
+                watch.look(self.waits.crashed, || !self.game_processes().is_empty())
+            } else {
+                None
+            };
+            if let Some(found) = found {
+                self.log(found.step());
+            }
+            // Even if the game has closed, the script could wait for Wine's other
+            // programs forever.
+            let has_crashed = matches!(found, Some(Crash::GameStuck | Crash::GameClosed));
+            if has_crashed {
                 crashed = true;
                 self.keep_crash_log(began, false);
             }
             let stop = STOP.swap(false, Ordering::Relaxed);
-            if stop || is_stuck {
+            if stop || has_crashed {
                 was_stopped |= stop;
-                closing.get_or_insert_with(Instant::now);
+                if closing.is_none() {
+                    closing = Some(Instant::now());
+                    if let Wine::Open(socket) = self.wine_server() {
+                        server = Some(socket);
+                    }
+                }
                 // SAFETY: this process hasn't been waited for, so its number
                 // can't belong to another one.
                 unsafe { kill(game.id() as c_int, SIGTERM) };
             }
             // The script waits for Wine to close, however long that takes. If
-            // that's too long, close Wine's programs, so that it can go on.
+            // that's too long, close Wine's programs, so that it can go on. If
+            // another session has started Wine since, only close the script.
             let waited = closing.map_or(Duration::ZERO, |since: Instant| since.elapsed());
             if forced == 0 && waited > self.waits.closing {
-                self.log("Wine didn't close, closing its programs");
-                self.kill_wine(false);
+                if self.kill_wine(server.as_deref(), false) {
+                    self.log("Wine didn't close, closed its programs");
+                }
                 forced = 1;
             } else if forced == 1 && waited > self.waits.closing + Duration::from_secs(5) {
-                self.log("Wine still didn't close, closing everything");
-                self.kill_wine(true);
+                if self.kill_wine(server.as_deref(), true) {
+                    self.log("Wine still didn't close, closed everything");
+                } else {
+                    self.log("Bridgeplay's script didn't end, closing it");
+                }
                 let _ = game.kill();
                 forced = 2;
             }
@@ -1400,6 +1453,9 @@ impl Launch {
             if path.is_file() && !path.ends_with("run") {
                 fs::copy(&path, copy.join(path.file_name()?)).ok()?;
             }
+        }
+        if !script.contains(ASK_ABOUT_CRASHES) {
+            self.log("Bridgeplay's crash settings weren't found, a crashed game could stay open");
         }
         let run = copy.join("run");
         let end_crashed_games = format!(r#"'"Auto"="1"' '"Debugger"={DEBUGGER}'"#);
@@ -1471,8 +1527,29 @@ impl Launch {
     }
 }
 
-/// Follows Wine's log while the game is open, to notice a crash that the game
-/// stays open after.
+/// What `CrashWatch` found out about a crash.
+#[derive(Clone, Copy, PartialEq)]
+enum Crash {
+    /// The game crashed, and is still open.
+    GameStuck,
+    /// The game crashed, and has closed, or this Mac doesn't show its process.
+    GameClosed,
+    /// A program crashed, and Wine's debugger didn't say which one.
+    Unknown,
+}
+
+impl Crash {
+    /// What the launcher's log says about it.
+    fn step(self) -> &'static str {
+        match self {
+            Self::GameStuck => "the game crashed but stayed open",
+            Self::GameClosed => "the game crashed, closing Wine",
+            Self::Unknown => "a program crashed, but it isn't known if it was the game",
+        }
+    }
+}
+
+/// Follows Wine's log while the game is open, to notice if the game crashes.
 struct CrashWatch {
     log: PathBuf,
     debugger_output: PathBuf,
@@ -1484,7 +1561,11 @@ struct CrashWatch {
     last_look: Instant,
     /// When a crash was first seen in the log.
     crashed: Option<SystemTime>,
-    is_done: bool,
+    /// When Wine's debugger was first seen to name the game.
+    game_crashed: Option<Instant>,
+    /// Whether `look` has returned these.
+    said_unknown: bool,
+    said_stuck: bool,
 }
 
 impl CrashWatch {
@@ -1497,48 +1578,61 @@ impl CrashWatch {
             unfinished: Vec::new(),
             last_look: Instant::now(),
             crashed: None,
-            is_done: false,
+            game_crashed: None,
+            said_unknown: false,
+            said_stuck: false,
         }
     }
 
-    /// Whether the game crashed at least `wait` ago, and is still open. Only
-    /// looks about once a second, and only says so once.
-    fn found_stuck_game(&mut self, wait: Duration, is_open: impl FnOnce() -> bool) -> bool {
-        if self.is_done || self.last_look.elapsed() < Duration::from_secs(1) {
-            return false;
+    /// Looks for a crash, about once a second. The game only counts as stuck
+    /// `wait` after Wine's debugger named it, and that's only returned once. So
+    /// is a crash that the debugger hasn't explained after `wait`. The debugger
+    /// could be slow, or a helper that the game can go on without could have
+    /// crashed, so this keeps looking.
+    fn look(&mut self, wait: Duration, is_open: impl FnOnce() -> bool) -> Option<Crash> {
+        if self.said_stuck || self.last_look.elapsed() < Duration::from_secs(1) {
+            return None;
         }
         self.last_look = Instant::now();
         // If the log can't be read now, try again at the next look.
         let _ = self.read_new_lines();
-        let Some(crashed) = self.crashed else {
-            return false;
-        };
-        if crashed.elapsed().unwrap_or_default() < wait {
-            return false;
+        let crashed = self.crashed?;
+        if self.game_crashed.is_none() {
+            match self.was_the_game(crashed) {
+                Some(true) => self.game_crashed = Some(Instant::now()),
+                // The game could still crash later.
+                Some(false) => return None,
+                None if self.said_unknown || crashed.elapsed().unwrap_or_default() < wait => {
+                    return None;
+                }
+                None => {
+                    self.said_unknown = true;
+                    return Some(Crash::Unknown);
+                }
+            }
         }
-        if self.was_another_program(crashed) {
-            self.crashed = None;
-            return false;
+        if !is_open() {
+            return Some(Crash::GameClosed);
         }
-        self.is_done = is_open();
-        self.is_done
+        self.said_stuck = self.game_crashed.is_some_and(|time| time.elapsed() >= wait);
+        self.said_stuck.then_some(Crash::GameStuck)
     }
 
-    /// Whether Wine's debugger says that the program that crashed wasn't the
-    /// game, but one such as a helper, which the game can go on without. The
-    /// debugger marks that program, such as `00000020 (D) C:\helper.exe`.
-    fn was_another_program(&self, crashed: SystemTime) -> bool {
+    /// Whether Wine's debugger says that the game is the program that crashed.
+    /// It marks that program, such as `00000020 (D) C:\helper.exe`, near the end
+    /// of its output. `None` if it hasn't written that whole line.
+    fn was_the_game(&self, crashed: SystemTime) -> Option<bool> {
         // The log is only looked at every second, so the debugger could have
         // started just before the crash was seen. Older output is about another
         // crash.
         if !changed_since(&self.debugger_output, crashed - Duration::from_secs(2)) {
-            return false;
+            return None;
         }
-        let output = fs::read(&self.debugger_output).unwrap_or_default();
+        let output = fs::read(&self.debugger_output).ok()?;
         String::from_utf8_lossy(&output)
-            .lines()
-            .find(|line| line.contains(" (D) "))
-            .is_some_and(|line| !line.contains("JustCause3.exe"))
+            .split_inclusive('\n')
+            .find(|line| line.contains(" (D) ") && line.ends_with('\n'))
+            .map(|line| line.contains("JustCause3.exe"))
     }
 
     fn read_new_lines(&mut self) -> io::Result<()> {
