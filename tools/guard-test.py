@@ -9,13 +9,21 @@ call through a table of three functions that the game crashed on. Then it runs
 it in a new Wine folder of its own, so the game's own folder and saves are never
 touched:
 
-  same build, guard loaded      the guard skips the call: exit code 42
-  another build, guard loaded   the guard stays off and Wine reports the crash
-  another crash, guard loaded   the guard passes it on to Wine unchanged
-  same build, no guard          Wine reports the crash and the program ends
+  same build, guard loaded       the guard skips the call: exit code 42
+  another build, guard loaded    the guard stays off and Wine reports the crash
+  another target, guard loaded   the same call, through another table, to
+                                 another bad address is Wine's to report
+  another table, guard loaded    the same call, through another table, to the
+                                 same address is Wine's to report
+  another call, guard loaded     the same call from somewhere else in the
+                                 program is Wine's to report
+  another crash, guard loaded    the guard passes it on to Wine unchanged
+  same build, no guard           Wine reports the crash and the program ends
 
 Wine is set up as the launcher sets up the game's, so a crash ends the program
-instead of waiting for an answer to a hidden dialog. Each run has a minute.
+instead of waiting for an answer to a hidden dialog, and Wine's debugger saves
+what it found to a file. Like the game, the stand-in has windows, not a
+console, which is why the file is needed. Each run has a minute.
 
 It needs Bridgeplay, Rosetta and Xcode's command line tools, so it isn't part of
 tools/check.sh or GitHub Actions.
@@ -38,11 +46,16 @@ STAMP, SIZE, BASE = 0x5787641C, 0x3241000, 0x140000000
 CHECK = 0x68D4FB, bytes.fromhex("48 8b 46 08 48 8d 15 3a b4 88 02 48 8d 4e 08 ff 50 10 84 c0 0f 84 0b 03 00 00")
 CALL = 0x68D551, bytes.fromhex("48 8b 46 08 48 8d 54 24 70 48 8d 4e 08 ff 90 a8 00 00 00")
 SKIP = 0x68D820, bytes.fromhex("45 33 e4 8b bd a8 00 00 00 8b 9d a0 00 00 00 41 ff c6")
+TABLE, TARGET = 0x22FE200, 0x3FF0000000000000
 SKIPPED, RETURNED = 42, 1
+# As the launcher sets it, in launcher.rs.
+DEBUGGER = r"cmd /c winedbg --auto %ld %ld > C:\windows\temp\justonmac-crash.txt 2>&1"
+FOUND = os.path.join("drive_c", "windows", "temp", "justonmac-crash.txt")
 
 
 def program(kind):
-    """The stand-in for the game. kind is "crash", "other build" or "other crash"."""
+    """The stand-in for the game. kind is "crash", "other build", "other target",
+    "other table", "other call" or "other crash"."""
     text_rva, rdata_rva = 0x68D000, 0x22FE000
     text = bytearray(b"\xcc" * 0x1000)
 
@@ -62,8 +75,13 @@ def program(kind):
     # rsi is the object; [rsi+8] is its table.
     obj = rdata_rva + 0x300
     code += b"\x48\x8d\x35" + struct.pack("<i", obj - (entry + len(code) + 7))
-    code += jump(entry + len(code), CALL[0])
+    # Another copy of the call, which returns somewhere else.
+    other_call = 0x68D600
+    code += jump(entry + len(code), other_call if kind == "other call" else CALL[0])
     put(entry, code)
+    put(other_call, CALL[1])
+    after_other = other_call + len(CALL[1])
+    put(after_other, bytes.fromhex("b8") + struct.pack("<I", RETURNED) + jump(after_other + 5, end))
     put(*CHECK)
     put(*CALL)
     after_call = CALL[0] + len(CALL[1])
@@ -73,12 +91,16 @@ def program(kind):
     put(after_skip, bytes.fromhex("b8") + struct.pack("<I", SKIPPED) + jump(after_skip + 5, end))
     put(end, bytes.fromhex("48 81 c4 88 00 00 00 41 5e 41 5c 5e 5f 5d 5b c3"))
 
-    # A table of three functions, then 1.0, where the call reads slot 0xa8.
+    # A table of three functions, then 1.0, where the call reads slot 0xa8,
+    # as in the game. The object uses it, or another table after it.
     rdata = bytearray(0x1000)
-    table = 0x200
-    rdata[table : table + 24] = struct.pack("<QQQ", *[BASE + entry] * 3)
-    rdata[table + 0xA8 : table + 0xB0] = struct.pack("<Q", 0x3FF0000000000000)
-    rdata[0x308:0x310] = struct.pack("<Q", BASE + rdata_rva + table)
+    table = TABLE - rdata_rva
+    other = table + 0x200
+    for start, target in ((table, TARGET), (other, 0x4000000000000000 if kind == "other target" else TARGET)):
+        rdata[start : start + 24] = struct.pack("<QQQ", *[BASE + entry] * 3)
+        rdata[start + 0xA8 : start + 0xB0] = struct.pack("<Q", target)
+    used = other if kind in ("other target", "other table") else table
+    rdata[0x308:0x310] = struct.pack("<Q", BASE + rdata_rva + used)
 
     # Sections with no data keep the program small but its size the game's.
     sections = [
@@ -99,10 +121,10 @@ def program(kind):
     at += 20
     struct.pack_into("<HBBIIIII", header, at, 0x20B, 14, 0, 0x1000, 0x1000, 0, entry, text_rva)
     at += 24
-    # No address randomization, like the game. Subsystem 3 is the console.
+    # No address randomization, like the game. Subsystem 2 has windows.
     struct.pack_into(
         "<QIIHHHHHHIIIIHHQQQQII", header, at, BASE, 0x1000, 0x200, 6, 0, 0, 0, 6, 0, 0, SIZE,
-        0x400, 0, 3, 0x8100, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        0x400, 0, 2, 0x8100, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
     )
     at += 88 + 16 * 8
     raw, body = 0x400, b""
@@ -145,17 +167,25 @@ def main():
         )
         prefix = os.path.join(work, "prefix")
         print("Setting up Wine...")
-        wine(prefix, "wineboot", "-i", timeout=300)
+        steps = [("wineboot", "-i")]
         # As the launcher sets up the game's folder.
-        wine(prefix, "reg", "add", r"HKCU\Software\Wine\WineDbg", "/v", "ShowCrashDialog", "/t", "REG_DWORD",
-             "/d", "0", "/f")
+        steps.append(("reg", "add", r"HKCU\Software\Wine\WineDbg", "/v", "ShowCrashDialog", "/t", "REG_DWORD",
+                      "/d", "0", "/f"))
         for key in (r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug",
                     r"HKLM\Software\Wow6432Node\Microsoft\Windows NT\CurrentVersion\AeDebug"):
-            wine(prefix, "reg", "add", key, "/v", "Auto", "/t", "REG_SZ", "/d", "1", "/f")
+            steps.append(("reg", "add", key, "/v", "Auto", "/t", "REG_SZ", "/d", "1", "/f"))
+            steps.append(("reg", "add", key, "/v", "Debugger", "/t", "REG_SZ", "/d", DEBUGGER, "/f"))
+        for step in steps:
+            code, log = wine(prefix, *step, timeout=300)
+            if code != 0:
+                sys.exit(f"Setting up Wine failed at {' '.join(step[:2])}, exit code {code}:\n{log[-2000:]}")
 
         cases = [
             ("same build, guard loaded", "crash", guard, SKIPPED, True),
             ("another build, guard loaded", "other build", guard, None, False),
+            ("another target, guard loaded", "other target", guard, None, True),
+            ("another table, guard loaded", "other table", guard, None, True),
+            ("another call, guard loaded", "other call", guard, None, True),
             ("another crash, guard loaded", "other crash", guard, None, True),
             ("same build, no guard", "crash", None, None, False),
         ]
@@ -164,16 +194,23 @@ def main():
             path = os.path.join(prefix, "drive_c", "standin.exe")
             with open(path, "wb") as out:
                 out.write(program(kind))
+            found = os.path.join(prefix, FOUND)
+            if os.path.exists(found):
+                os.remove(found)
             began = time.monotonic()
             code, log = wine(prefix, r"C:\standin.exe", guard=use_guard)
             took = time.monotonic() - began
             crashed = "Unhandled page fault" in log
             on = "justonmac guard: on" in log
+            report = open(found, errors="replace").read() if os.path.exists(found) else ""
+            # The debugger marks the program that crashed with (D).
+            named = any(" (D) " in line and "standin.exe" in line for line in report.splitlines())
             if wanted is not None:
-                good = code == wanted and not crashed
+                good = code == wanted and not crashed and not report
             else:
-                # Wine reports it and the program ends by itself.
-                good = code is not None and code != SKIPPED and crashed and "Backtrace:" in log
+                # Wine reports it, its debugger saves what it found about this
+                # program, and the program ends by itself.
+                good = code is not None and code != SKIPPED and crashed and "Backtrace:" in report and named
             good = good and on == guard_on
             failed += not good
             ended = "didn't end" if code is None else f"exit code {code}"

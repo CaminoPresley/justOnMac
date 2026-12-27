@@ -64,6 +64,10 @@ static const uint8_t call_code[] = {0x48, 0x8b, 0x46, 0x08, 0x48, 0x8d, 0x54, 0x
 #define RETURN (CALL + sizeof(call_code))
 // The slot in the table of functions that the call reads.
 #define SLOT 0xa8u
+// The table of a destroyed object: its most basic class's, which has three
+// functions. Its slot holds the number 1.0, which the call jumps to.
+#define TABLE 0x22fe200u
+#define TARGET 0x3ff0000000000000ull
 // The game's skip, where the type check jumps for an object of another type:
 //   xor r12d,r12d; mov edi,[rbp+0xa8]; mov ebx,[rbp+0xa0]; inc r14d
 #define SKIP 0x68d820u
@@ -74,7 +78,9 @@ static const int guarded[] = {SIGSEGV, SIGBUS};
 #define GUARDED (sizeof(guarded) / sizeof(guarded[0]))
 
 // Wine's handlers, which every signal that isn't the game's crash goes to.
-static struct sigaction wine_action[GUARDED];
+// Each is set once, before the guard is put in front of it.
+typedef void (*handler_t)(int, siginfo_t *, void *);
+static _Atomic(handler_t) wine_handler[GUARDED];
 static _Atomic bool armed;
 static _Atomic unsigned long skipped;
 
@@ -87,20 +93,18 @@ static bool skip_destroyed(siginfo_t *info, void *context)
 	if (!atomic_load_explicit(&armed, memory_order_acquire) || info == NULL || context == NULL)
 		return false;
 	_STRUCT_X86_THREAD_STATE64 *state = &((ucontext_t *)context)->uc_mcontext->__ss;
-	uint64_t rip = state->__rip, rax = state->__rax, rsp = state->__rsp;
-	// The fault was running the code it jumped to, not reading or writing
-	// memory: a fault at the start of a real function, such as one that grows
-	// the stack, is Wine's to handle.
-	if ((uint64_t)info->si_addr != rip)
+	uint64_t rip = state->__rip, rsp = state->__rsp;
+	// It jumped to the number, and running it faulted: nothing was read or
+	// written. Any other fault, such as one at the start of a real function
+	// that grows the stack, is Wine's to handle.
+	if (rip != TARGET || (uint64_t)info->si_addr != TARGET)
 		return false;
-	// rax still holds the object's table, which is in the game's program, so
-	// reading from it can't fault. It's where the jump came from.
-	if (rax < IMAGE || rax > IMAGE + IMAGE_SIZE - SLOT - sizeof(uint64_t) || rax % sizeof(uint64_t) != 0)
+	// The registers are as the guarded call leaves them: rax is the destroyed
+	// object's table, rcx is the object, and rdx is a place on the stack, above
+	// where the call returns to.
+	if (state->__rax != IMAGE + TABLE || state->__rcx != state->__rsi + 8 || state->__rdx != rsp + 8 + 0x70)
 		return false;
-	if (*(const uint64_t *)(rax + SLOT) != rip)
-		return false;
-	// The call that jumped there pushed where it returns to, so the stack is
-	// readable.
+	// So the call pushed where it returns to, and the stack is readable.
 	if (rsp % 16 != 8 || *(const uint64_t *)rsp != IMAGE + RETURN)
 		return false;
 	state->__rsp = rsp + sizeof(uint64_t);
@@ -116,7 +120,7 @@ static void guard_handler(int sig, siginfo_t *info, void *context)
 		return;
 	for (unsigned i = 0; i < GUARDED; i++)
 		if (guarded[i] == sig) {
-			wine_action[i].sa_sigaction(sig, info, context);
+			atomic_load_explicit(&wine_handler[i], memory_order_acquire)(sig, info, context);
 			return;
 		}
 }
@@ -136,26 +140,31 @@ static bool matches(uint32_t rva, const uint8_t *code, size_t size)
 	return size <= sizeof(found) && read_memory(IMAGE + rva, found, size) && memcmp(found, code, size) == 0;
 }
 
-// 1 if the game's July 2016 build is in this process, 0 if no program is there
-// yet, and -1 if another program or build is.
-static int find_game(void)
+// What's at the game's address in this process.
+enum found { NOTHING, GAME, OTHER_PROGRAM, OTHER_CODE };
+
+// Wine copies a program in bit by bit, so for a moment its header can be there
+// and its code not yet. Only an answer that stays the same counts.
+static enum found find_game(void)
 {
 	uint8_t header[0x200];
 	if (!read_memory(IMAGE, header, sizeof(header)))
-		return 0;
+		return NOTHING;
 	uint32_t pe;
 	memcpy(&pe, header + 0x3c, sizeof(pe));
 	if (header[0] != 'M' || header[1] != 'Z' || pe > sizeof(header) - 0x60 || memcmp(header + pe, "PE\0\0", 4) != 0)
-		return -1;
+		return OTHER_PROGRAM;
 	uint32_t stamp, size;
 	memcpy(&stamp, header + pe + 8, sizeof(stamp));
 	memcpy(&size, header + pe + 24 + 56, sizeof(size));
 	if (stamp != STAMP || size != IMAGE_SIZE)
-		return -1;
+		return OTHER_PROGRAM;
+	uint64_t target;
 	if (!matches(CHECK, check_code, sizeof(check_code)) || !matches(CALL, call_code, sizeof(call_code)) ||
-	    !matches(SKIP, skip_code, sizeof(skip_code)))
-		return -1;
-	return 1;
+	    !matches(SKIP, skip_code, sizeof(skip_code)) ||
+	    !read_memory(IMAGE + TABLE + SLOT, &target, sizeof(target)) || target != TARGET)
+		return OTHER_CODE;
+	return GAME;
 }
 
 // Whether a handler is in Wine's ntdll.so. Wine's handlers don't pass signals
@@ -169,32 +178,27 @@ static bool is_wine(void (*handler)(int, siginfo_t *, void *))
 	return strcmp(slash ? slash + 1 : image.dli_fname, "ntdll.so") == 0;
 }
 
-// Puts the guard in front of Wine's handlers, and again if Wine replaces it.
-// Returns whether it's in front of both.
-static bool take_over(void)
+// Puts the guard in front of Wine's handler for guarded[i], once. 1 if it's
+// there, 0 if Wine's isn't yet, and -1 if another program's handler is, which
+// is left alone.
+static int take_over(unsigned i)
 {
-	bool all = true;
-	for (unsigned i = 0; i < GUARDED; i++) {
-		struct sigaction now;
-		if (sigaction(guarded[i], NULL, &now) != 0) {
-			all = false;
-			continue;
-		}
-		if ((now.sa_flags & SA_SIGINFO) && now.sa_sigaction == guard_handler)
-			continue;
-		// Only Wine's: until it has one, a crash is the default's, as before,
-		// and any other program's handler is left alone.
-		if (!(now.sa_flags & SA_SIGINFO) || !is_wine(now.sa_sigaction)) {
-			all = false;
-			continue;
-		}
-		wine_action[i] = now;
-		struct sigaction ours = now;
-		ours.sa_sigaction = guard_handler;
-		if (sigaction(guarded[i], &ours, NULL) != 0)
-			all = false;
+	struct sigaction now, replaced;
+	if (sigaction(guarded[i], NULL, &now) != 0 || !(now.sa_flags & SA_SIGINFO) || now.sa_sigaction == NULL)
+		return 0;
+	if (!is_wine(now.sa_sigaction))
+		return -1;
+	atomic_store_explicit(&wine_handler[i], now.sa_sigaction, memory_order_release);
+	struct sigaction ours = now;
+	ours.sa_sigaction = guard_handler;
+	if (sigaction(guarded[i], &ours, &replaced) != 0)
+		return -1;
+	// If something changed the handler since it was read, it's put back.
+	if (replaced.sa_sigaction != now.sa_sigaction || replaced.sa_flags != now.sa_flags) {
+		sigaction(guarded[i], &replaced, NULL);
+		return -1;
 	}
-	return all;
+	return 1;
 }
 
 static void pause_for(double seconds)
@@ -208,20 +212,38 @@ static void *watch(void *unused)
 {
 	(void)unused;
 	// Wine maps the game's program as the process starts. Give up after ten
-	// minutes, or at once in a process for another program.
-	int found = 0;
-	for (int tries = 0; tries < 1200 && found == 0; tries++) {
+	// minutes, or once another program has been there for 5 seconds.
+	enum found found = NOTHING, last = NOTHING;
+	int same = 0;
+	for (int tries = 0; tries < 1200; tries++) {
 		pause_for(0.5);
 		found = find_game();
+		same = found == last ? same + 1 : 0;
+		last = found;
+		if (found == GAME || (found != NOTHING && same >= 10))
+			break;
 	}
-	if (found <= 0)
+	if (found == OTHER_CODE)
+		fprintf(stderr, "justonmac guard: off, this copy of the game isn't the one it knows\n");
+	if (found != GAME)
 		return NULL;
 	// Wine sets its handlers up as it starts too, perhaps after the program
-	// is mapped.
-	bool ready = false;
-	for (int tries = 0; tries < 600 && !(ready = take_over()); tries++)
-		pause_for(0.1);
-	if (!ready) {
+	// is mapped, and never again.
+	int taken[GUARDED] = {0};
+	bool waiting = true, any = false;
+	for (int tries = 0; tries < 600 && waiting; tries++) {
+		waiting = false;
+		for (unsigned i = 0; i < GUARDED; i++) {
+			if (taken[i] == 0)
+				taken[i] = take_over(i);
+			waiting |= taken[i] == 0;
+		}
+		if (waiting)
+			pause_for(0.1);
+	}
+	for (unsigned i = 0; i < GUARDED; i++)
+		any |= taken[i] == 1;
+	if (!any) {
 		fprintf(stderr, "justonmac guard: off, Wine's crash handlers weren't found\n");
 		return NULL;
 	}
@@ -230,7 +252,6 @@ static void *watch(void *unused)
 	unsigned long told = 0;
 	for (;;) {
 		pause_for(1.0);
-		take_over();
 		unsigned long now = atomic_load_explicit(&skipped, memory_order_relaxed);
 		if (now != told) {
 			fprintf(stderr,

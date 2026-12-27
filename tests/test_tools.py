@@ -538,13 +538,19 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(self.at(program, self.constant(rva), len(expected)), expected, rva)
 
     def test_calls_through_the_slot_after_a_short_table(self):
-        program = guard_test.program("crash")
-        table = 0x1422FE200 - 0x140000000
-        slot = self.constant("SLOT")
-        self.assertEqual(struct.unpack("<Q", self.at(program, table + slot, 8))[0], 0x3FF0000000000000)
+        table, slot = self.constant("TABLE"), self.constant("SLOT")
+        target = int(re.search(r"#define TARGET (0x[0-9a-f]+)ull", GUARD).group(1), 16)
+        crash = guard_test.program("crash")
+        self.assertEqual(struct.unpack("<Q", self.at(crash, table + slot, 8))[0], target)
+        # The others leave the game's table as it is, so the guard is on.
+        for kind in ("other target", "other table"):
+            other = guard_test.program(kind)
+            self.assertEqual(struct.unpack("<Q", self.at(other, table + slot, 8))[0], target)
+            self.assertNotEqual(other, crash)
 
     def test_other_builds_differ_only_where_meant(self):
-        crash, other_build, other_crash = (guard_test.program(kind) for kind in ("crash", "other build", "other crash"))
+        kinds = ("crash", "other build", "other crash")
+        crash, other_build, other_crash = (guard_test.program(kind) for kind in kinds)
         pe = struct.unpack_from("<I", crash, 0x3C)[0]
         self.assertEqual(struct.unpack_from("<I", other_build, pe + 8)[0], self.constant("STAMP") + 1)
         self.assertEqual(len(crash), len(other_build))
