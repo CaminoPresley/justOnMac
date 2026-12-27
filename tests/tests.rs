@@ -2677,14 +2677,15 @@ fn closes_a_crashed_game_that_this_mac_does_not_show() {
     let server = server.display();
     let game = stuck_program(Path::new("/bin/bash"), r"C:\games\JustCause3.exe");
     let steps = wine.data.join("justonmac-launch.log");
-    // The second time, another session's Wine has replaced the game's before the
-    // crash is noticed.
-    for replace in ["", "replace"] {
+    // The second time, Wine's log is emptied after the crash is noticed. The
+    // third time, another session's Wine has replaced the game's before that.
+    for replace in ["", "empty", "replace"] {
         let _ = fs::remove_file(&steps);
         let _ = fs::remove_dir_all(&wine.start.crash_logs);
         let replace = match replace {
             "" => String::new(),
-            _ => format!("sleep 0.5; {server} -k; {server} -p30"),
+            "replace" => format!("sleep 0.5; {server} -k; {server} -p30"),
+            _ => format!("(sleep 1.8; : > '{}') &", wine_log(&mac).display()),
         };
         let script = format!(
             "export STEAM_COMPAT_DATA_PATH='{}'
@@ -2708,7 +2709,7 @@ fn closes_a_crashed_game_that_this_mac_does_not_show() {
         assert!(!steps.contains("game quit"));
         assert_eq!(names_in(&wine.start.crash_logs).len(), 1);
         assert!(!wine.start.tool.join("launch").exists());
-        if replace.is_empty() {
+        if !replace.contains(" -k") {
             assert_eq!(wine.asked(), "-p30\n-k\n");
             assert!(!wine.is_running());
         } else {

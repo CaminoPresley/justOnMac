@@ -1636,8 +1636,10 @@ impl CrashWatch {
         self.last_look = Instant::now();
         // If the log can't be read now, try again at the next look.
         let _ = self.read_new_lines();
-        let crashed = self.crashed?;
+        // Once the debugger has named the game, that stays known, even if the
+        // log is emptied since.
         if self.game_crashed.is_none() {
+            let crashed = self.crashed?;
             match self.was_the_game(crashed) {
                 Some(true) => self.game_crashed = Some(Instant::now()),
                 // The game could still crash later.
