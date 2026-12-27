@@ -13,13 +13,15 @@
 //! If a start from here ends badly, Bridgeplay does all of its steps next time.
 //! Wine's log and the exit code show most crashes. One that leaves no message
 //! in the log can look like quitting, because closing Wine hides the exit code.
+//! Wine's log is kept after a start that ended badly, as the next one clears it.
 //!
 //! Steam runs this as a compatibility tool: `run <verb> <program> ...`
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_int};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -50,6 +52,52 @@ const SAVE: &str = r#"  (umask 077; for item in HOME="$HOME" USER="$USER" LOGNAM
 
 /// The frame pacer, code/pacer.m, which build.rs builds.
 const PACER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pacer.dylib"));
+/// The crash guard, code/guard.m, which build.rs builds too.
+const GUARD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guard.dylib"));
+
+/// How Bridgeplay's script turns `Auto` off each time it does its usual steps,
+/// which a copy of the script changes. See `end_crashed_games`.
+const ASK_ABOUT_CRASHES: &str = r#"'"Auto"="0"'"#;
+
+/// What Wine runs when a program crashes, written as in Wine's registry files.
+/// The debugger's output from a program with windows, such as the game, doesn't
+/// reach Wine's log, so it goes to a file: `DEBUGGER_OUTPUT`.
+const DEBUGGER: &str =
+    r#""cmd /c winedbg --auto %ld %ld > C:\\windows\\temp\\justonmac-crash.txt 2>&1""#;
+const DEBUGGER_OUTPUT: &str = "pfx/drive_c/windows/temp/justonmac-crash.txt";
+
+/// One of Wine's registry keys, and the values it needs. Both are written as in
+/// Wine's registry files.
+type RegistryKey = (&'static str, &'static [(&'static str, &'static str)]);
+
+const AE_DEBUG: &[(&str, &str)] = &[("Auto", r#""1""#), ("Debugger", DEBUGGER)];
+
+/// Each of Wine's registry files that `end_crashed_games` changes.
+const CRASH_SETTINGS: [(&str, &[RegistryKey]); 2] = [
+    (
+        "system.reg",
+        &[
+            (
+                r"Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug",
+                AE_DEBUG,
+            ),
+            (
+                r"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug",
+                AE_DEBUG,
+            ),
+        ],
+    ),
+    (
+        "user.reg",
+        &[(
+            r"Software\\Wine\\WineDbg",
+            &[("ShowCrashDialog", "dword:00000000")],
+        )],
+    ),
+];
+
+/// How many of Wine's logs from starts that ended badly are kept.
+const CRASH_LOGS: usize = 10;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -127,6 +175,7 @@ pub fn tool_folder(exe: &Path) -> Option<PathBuf> {
 pub fn main(tool: &Path) -> Result<i32> {
     let paths = Paths::for_this_mac()?;
     let bridgeplay = bridgeplay_tool(&paths).ok_or("Bridgeplay's tool was not found.")?;
+    let home = env::home_dir().ok_or("Your home folder could not be found.")?;
     let launch = Launch {
         tool: tool.to_path_buf(),
         bridgeplay: paths
@@ -135,10 +184,12 @@ pub fn main(tool: &Path) -> Result<i32> {
             .join(bridgeplay),
         bridgeplay_data: paths.bridgeplay_data,
         wine_servers: format!("/tmp/.wine-{}", user_id()).into(),
+        crash_logs: home.join("Library/Logs/justOnMac"),
+        waits: Waits::default(),
         args: env::args_os().skip(1).collect(),
         env: env::vars_os().collect(),
     };
-    launch.with_frame_pacer().run()
+    launch.with_frame_pacer().with_crash_guard().run()
 }
 
 pub struct Launch {
@@ -148,9 +199,30 @@ pub struct Launch {
     pub bridgeplay_data: PathBuf,
     /// Where Wine keeps a folder for each of this user's running servers.
     pub wine_servers: PathBuf,
+    /// Where Wine's logs from starts that ended badly are kept.
+    pub crash_logs: PathBuf,
+    pub waits: Waits,
     /// The verb, then the program to run.
     pub args: Vec<OsString>,
     pub env: BTreeMap<OsString, OsString>,
+}
+
+/// How long the launcher waits before it closes programs that are stuck.
+pub struct Waits {
+    /// How long a crashed game can stay open. Wine's debugger needs a few
+    /// seconds to write the cause to Wine's log.
+    pub crashed: Duration,
+    /// How long Bridgeplay's script can take to close Wine.
+    pub closing: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            crashed: Duration::from_secs(20),
+            closing: Duration::from_secs(15),
+        }
+    }
 }
 
 /// A Bridgeplay setting, and whether a value is one Bridgeplay's per-game
@@ -217,11 +289,7 @@ impl Launch {
     /// be saved. If the user turns on a limit in Bridgeplay's sidebar while
     /// playing, the pacer stands down.
     pub fn with_frame_pacer(mut self) -> Self {
-        let starts_game = self
-            .args
-            .first()
-            .is_some_and(|verb| verb == "waitforexitandrun");
-        if !self.is_this_game() || !starts_game {
+        if !self.starts_this_game() {
             return self;
         }
         let files = self.file_settings();
@@ -238,40 +306,59 @@ impl Launch {
             .chosen_value(SUSTAINED, &files)
             .is_some_and(|value| value == "1");
         let pacer = (!frame_generation && !sustained)
-            .then(|| self.save_pacer())
+            .then(|| self.save_library("pacer.dylib", PACER))
             .flatten();
         let Some(pacer) = pacer else {
             self.env
                 .insert("BRIDGEPLAY_FPS_LIMIT".into(), "display".into());
             return self;
         };
-        // Bridgeplay loads these after its own overlay, in the game's process.
+        self.add_library(pacer);
+        self
+    }
+
+    /// Adds the crash guard to the game's process. It gets the game past one
+    /// known crash, and has nothing to do with how frames are limited, so it's
+    /// used with any settings. Without it, the game still runs.
+    pub fn with_crash_guard(mut self) -> Self {
+        if self.starts_this_game()
+            && let Some(guard) = self.save_library("guard.dylib", GUARD)
+        {
+            self.add_library(guard);
+        }
+        self
+    }
+
+    /// Bridgeplay loads these after its own overlay, in the game's process.
+    fn add_library(&mut self, library: PathBuf) {
         let name = OsString::from("STEAM_DYLD_INSERT_LIBRARIES");
         let mut libraries = self.env.remove(&name).unwrap_or_default();
         if !libraries.is_empty() {
             libraries.push(":");
         }
-        libraries.push(pacer);
+        libraries.push(library);
         self.env.insert(name, libraries);
-        self
     }
 
-    /// Saves the frame pacer next to this program, if it isn't there already.
-    /// A new file replaces the old one, so a game that's using it is fine.
-    fn save_pacer(&self) -> Option<PathBuf> {
-        let path = self.tool.join("pacer.dylib");
-        if fs::read(&path).is_ok_and(|saved| saved == PACER) {
+    /// Saves a library next to this program, if it isn't there already. A new
+    /// file replaces the old one, so a game that's using it is fine.
+    fn save_library(&self, name: &str, data: &[u8]) -> Option<PathBuf> {
+        let path = self.tool.join(name);
+        if fs::read(&path).is_ok_and(|saved| saved == data) {
             return Some(path);
         }
-        let partial = self
-            .tool
-            .join(format!("pacer.dylib.{}", std::process::id()));
-        let saved = fs::write(&partial, PACER).and_then(|()| fs::rename(&partial, &path));
+        let partial = self.tool.join(format!("{name}.{}", std::process::id()));
+        let saved = fs::write(&partial, data).and_then(|()| fs::rename(&partial, &path));
         if saved.is_err() {
             let _ = fs::remove_file(&partial);
             return None;
         }
         Some(path)
+    }
+
+    fn starts_this_game(&self) -> bool {
+        let verb = self.args.first();
+        self.is_this_game() && verb.is_some_and(|verb| verb == "waitforexitandrun")
     }
 
     fn is_this_game(&self) -> bool {
@@ -386,24 +473,56 @@ impl Launch {
         };
         if text.as_bytes()[at] == b'1' {
             text.replace_range(at..at + 1, "0");
-            let Ok(file) = fs::metadata(&settings) else {
-                return;
-            };
-            let partial =
-                settings.with_file_name(format!(".settings.json.justonmac-{}", std::process::id()));
-            let saved = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&partial)
-                .and_then(|mut new| new.write_all(text.as_bytes()))
-                .and_then(|()| fs::set_permissions(&partial, file.permissions()))
-                .and_then(|()| fs::rename(&partial, &settings));
-            if saved.is_err() {
-                let _ = fs::remove_file(&partial);
+            if replace_file(&settings, text.as_bytes()).is_err() {
                 return;
             }
         }
         let _ = write_file(&done, "");
+    }
+
+    /// Makes a crashed game end by itself. Bridgeplay turns off the setting
+    /// that does this, so Wine asks first whether to look for the cause. That
+    /// message is behind the full-screen game, which looks frozen until someone
+    /// closes it, and nothing shows that it crashed. With these settings, Wine's
+    /// debugger saves the cause, then ends the game.
+    ///
+    /// Wine reads these files when it starts, and replaces them when it closes,
+    /// so they're only changed while it's closed. None of the files that decide
+    /// whether the saved command can be used are changed, so the game starts as
+    /// quickly as before. Bridgeplay's own steps change the setting back while
+    /// Wine is open, so `copy_bridgeplay` changes that too.
+    fn end_crashed_games(&self) {
+        let is_closed = || matches!(self.wine_server(), Wine::Closed);
+        // Unfinished Wine files are for Bridgeplay to repair first.
+        if !is_closed() || self.bridgeplay_has_work() {
+            return;
+        }
+        let Some(lock) = self.lock_prefix() else {
+            return;
+        };
+        for (name, keys) in CRASH_SETTINGS {
+            let path = self.data().join("pfx").join(name);
+            let Ok(mut file) = fs::read(&path) else {
+                continue;
+            };
+            if !file.starts_with(b"WINE REGISTRY Version 2\n") {
+                continue;
+            }
+            let mut changed = false;
+            for (key, values) in keys {
+                changed |= set_registry_values(&mut file, key, values, SystemTime::now());
+            }
+            // Another program could have started Wine since.
+            if changed && is_closed() {
+                match replace_file(&path, &file) {
+                    Ok(()) => self.log(&format!("changed crash settings in {name}")),
+                    Err(error) => self.log(&format!("couldn't change {name}: {error}")),
+                }
+            }
+        }
+        // The start takes this lock again straight away. Only closing the file
+        // could leave it locked, while another program is starting with a copy.
+        let _ = lock.unlock();
     }
 
     pub fn run(&self) -> Result<i32> {
@@ -411,8 +530,16 @@ impl Launch {
         self.wait_for_wine_to_close();
         let is_game = self.is_this_game() && self.var("STEAM_COMPAT_DATA_PATH").is_some();
         match verb {
-            Some(b"run") if is_game && self.is_install_check() => self.check_installs(),
-            Some(b"waitforexitandrun") if is_game => self.start(),
+            // The check can leave Wine open for the game, so it needs the crash
+            // settings too.
+            Some(b"run") if is_game && self.is_install_check() => {
+                self.end_crashed_games();
+                self.check_installs()
+            }
+            Some(b"waitforexitandrun") if is_game => {
+                self.end_crashed_games();
+                self.start()
+            }
             _ => {
                 // This replaces this program, so it only returns if it fails.
                 let error = self.bridgeplay_command(&self.bridgeplay).exec();
@@ -577,6 +704,7 @@ impl Launch {
 
     fn start(&self) -> Result<i32> {
         listen_for_stop();
+        let _ = fs::remove_file(self.debugger_output());
         self.turn_off_game_vsync();
         let saved = self.tool.join("launch");
         if let Some(status) = self.start_from_saved(&saved)? {
@@ -927,6 +1055,8 @@ impl Launch {
         let mut game_quit = false;
         let mut closed_wine = false;
         let mut last_look = Instant::now();
+        let mut watch = CrashWatch::new(self.wine_log_file(), self.debugger_output(), began);
+        let mut crashed = false;
         let status = loop {
             if server.is_none()
                 && let Wine::Open(socket) = self.wine_server()
@@ -953,9 +1083,16 @@ impl Launch {
                 game_pid = None;
                 game_quit = true;
             }
-            if STOP.swap(false, Ordering::Relaxed) {
+            let is_stuck = watch.found_stuck_game(self.waits.crashed, || game_pid.is_some());
+            if is_stuck {
+                self.log("the game crashed but stayed open");
+                crashed = true;
+                self.keep_crash_log(began, false);
+            }
+            let stop = STOP.swap(false, Ordering::Relaxed);
+            if stop || is_stuck {
                 self.log("stopping");
-                was_stopped = true;
+                was_stopped |= stop;
                 self.stop_game();
                 self.close_wine(recorded, server.as_deref());
                 stopped = Some(Instant::now());
@@ -974,9 +1111,13 @@ impl Launch {
         self.close_wine(recorded, server.as_deref());
         self.log("ended");
         let code = exit_code(status);
-        let ended_well = was_stopped
-            || STOP.load(Ordering::Relaxed)
-            || ended_well(code, started.elapsed(), closed_wine);
+        let ended_well = !crashed
+            && (was_stopped
+                || STOP.load(Ordering::Relaxed)
+                || ended_well(code, started.elapsed(), closed_wine));
+        if !crashed {
+            self.keep_crash_log(began, ended_well);
+        }
         Ok(Some((code, ended_well)))
     }
 
@@ -1000,15 +1141,37 @@ impl Launch {
 
     /// The game's own Windows process, but only if it uses this Wine prefix.
     fn game_processes(&self) -> Vec<c_int> {
+        let games = self.wine_processes(r"^[A-Za-z]:\\.*\\JustCause3\.exe");
+        games.into_iter().map(|(pid, _)| pid).collect()
+    }
+
+    /// The processes whose commands match `pattern`, but only if they use this
+    /// Wine prefix.
+    fn wine_processes(&self, pattern: &str) -> Vec<(c_int, Process)> {
         let prefix = self.data().join("pfx");
         let wanted = [b"WINEPREFIX=".as_slice(), prefix.as_os_str().as_bytes()].concat();
-        let pattern = r"^[A-Za-z]:\\.*\\JustCause3\.exe";
         let found = run(Command::new("/usr/bin/pgrep").args(["-f", pattern])).unwrap_or_default();
         found
             .lines()
             .filter_map(|pid| pid.parse::<c_int>().ok())
-            .filter(|&pid| environment(pid).contains(&wanted))
+            .filter_map(|pid| Some((pid, process(pid)?)))
+            .filter(|(_, process)| process.env.contains(&wanted))
             .collect()
+    }
+
+    /// Closes every program in this Wine prefix straight away, for when Wine
+    /// can't. Wine's server saves its settings and closes by itself once they've
+    /// gone, so it's only closed too if `and_server` is set. Other programs that
+    /// were only given the prefix, such as a script, are left alone.
+    fn kill_wine(&self, and_server: bool) {
+        for (pid, process) in self.wine_processes(r"^[A-Za-z]:\\|wine") {
+            let program = process.path.file_name().unwrap_or_default().as_bytes();
+            let is_wine = program.starts_with(b"wine") || is_windows_path(&process.args);
+            if is_wine && (and_server || !program.starts_with(b"wineserver")) {
+                // SAFETY: this only sends a signal to a process in this prefix.
+                unsafe { kill(pid, SIGKILL) };
+            }
+        }
     }
 
     /// Closes the game's Wine, which closes the game and everything else it
@@ -1152,11 +1315,42 @@ impl Launch {
         // the key from after its steps, when it saves the command. If anything
         // changes while the game is open, the command might not match.
         let mut key_at_start = None;
+        let mut was_stopped = false;
+        let mut watch = CrashWatch::new(self.wine_log_file(), self.debugger_output(), began);
+        let mut crashed = false;
+        // When the script was first asked to close the game, and how many of the
+        // steps below have been taken since, if it's stuck.
+        let mut closing = None;
+        let mut forced = 0;
         let status = loop {
-            if STOP.swap(false, Ordering::Relaxed) {
+            let is_stuck = watch.found_stuck_game(self.waits.crashed, || {
+                closing.is_none() && !self.game_processes().is_empty()
+            });
+            if is_stuck {
+                self.log("the game crashed but stayed open");
+                crashed = true;
+                self.keep_crash_log(began, false);
+            }
+            let stop = STOP.swap(false, Ordering::Relaxed);
+            if stop || is_stuck {
+                was_stopped |= stop;
+                closing.get_or_insert_with(Instant::now);
                 // SAFETY: this process hasn't been waited for, so its number
                 // can't belong to another one.
                 unsafe { kill(game.id() as c_int, SIGTERM) };
+            }
+            // The script waits for Wine to close, however long that takes. If
+            // that's too long, close Wine's programs, so that it can go on.
+            let waited = closing.map_or(Duration::ZERO, |since: Instant| since.elapsed());
+            if forced == 0 && waited > self.waits.closing {
+                self.log("Wine didn't close, closing its programs");
+                self.kill_wine(false);
+                forced = 1;
+            } else if forced == 1 && waited > self.waits.closing + Duration::from_secs(5) {
+                self.log("Wine still didn't close, closing everything");
+                self.kill_wine(true);
+                let _ = game.kill();
+                forced = 2;
             }
             if let Some(status) = check(&mut game)? {
                 break status;
@@ -1166,6 +1360,14 @@ impl Launch {
             }
             thread::sleep(Duration::from_millis(10));
         };
+        if crashed || forced == 2 {
+            // Bridgeplay takes this for a normal Stop, or had no time to say how
+            // the game ended. Without a record, it does all of its steps next time.
+            let _ = fs::remove_file(self.last_launch());
+        }
+        if !crashed {
+            self.keep_crash_log(began, was_stopped || status.success());
+        }
         if let Ok(command) = fs::read(&record)
             && parse(&command).is_some()
             && self.drew_since(began)
@@ -1180,7 +1382,8 @@ impl Launch {
         Ok(exit_code(status))
     }
 
-    /// Copies Bridgeplay's tool, and changes the copy to save its command.
+    /// Copies Bridgeplay's tool, and changes the copy to save its command, and
+    /// to leave on the setting that ends a crashed game.
     /// Bridgeplay's own files are never changed. Its folder name stays the
     /// same, because the script uses it.
     pub fn copy_bridgeplay(&self) -> Option<PathBuf> {
@@ -1199,17 +1402,48 @@ impl Launch {
             }
         }
         let run = copy.join("run");
-        fs::write(&run, script.replace(START, &format!("{SAVE}{START}"))).ok()?;
+        let end_crashed_games = format!(r#"'"Auto"="1"' '"Debugger"={DEBUGGER}'"#);
+        let script = script
+            .replace(START, &format!("{SAVE}{START}"))
+            .replace(ASK_ABOUT_CRASHES, &end_crashed_games);
+        fs::write(&run, script).ok()?;
         fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).ok()?;
         Some(copy)
     }
 
     /// Wine's log, which each launch replaces.
     fn wine_log(&self) -> String {
-        let log = self
-            .bridgeplay_data
-            .join(format!("launchers/{GAME_ID}/bridgeplay-wine.log"));
-        String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned()
+        String::from_utf8_lossy(&fs::read(self.wine_log_file()).unwrap_or_default()).into_owned()
+    }
+
+    fn wine_log_file(&self) -> PathBuf {
+        self.bridgeplay_data
+            .join(format!("launchers/{GAME_ID}/bridgeplay-wine.log"))
+    }
+
+    /// Where Wine's debugger saves what it finds about a crash.
+    fn debugger_output(&self) -> PathBuf {
+        self.data().join(DEBUGGER_OUTPUT)
+    }
+
+    /// Keeps a copy of Wine's log if the start at `began` ended badly, or the
+    /// log shows a crash, with what Wine's debugger found after it. Without
+    /// one, the next launch would clear them. If this fails, only the launcher's
+    /// own log says so.
+    fn keep_crash_log(&self, began: SystemTime, ended_well: bool) {
+        let log = self.wine_log_file();
+        // If the game never got as far as Wine, the log is from an older start.
+        if !changed_since(&log, began) || (ended_well && !shows_crash(&self.wine_log())) {
+            return;
+        }
+        let debugger = self.debugger_output();
+        let debugger = changed_since(&debugger, began)
+            .then(|| fs::read(debugger).ok())
+            .flatten();
+        match save_crash_log(&log, debugger.as_deref(), &self.crash_logs) {
+            Ok(saved) => self.log(&format!("saved Wine's log as {}", saved.display())),
+            Err(error) => self.log(&format!("couldn't save Wine's log: {error}")),
+        }
     }
 
     /// Whether the game has drawn anything since `began`.
@@ -1235,6 +1469,248 @@ impl Launch {
             .open(path)
             .and_then(|mut file| writeln!(file, "{} {step}", now.as_millis()));
     }
+}
+
+/// Follows Wine's log while the game is open, to notice a crash that the game
+/// stays open after.
+struct CrashWatch {
+    log: PathBuf,
+    debugger_output: PathBuf,
+    /// When this start began. The log is from an older one until it changes.
+    began: SystemTime,
+    /// How much of the log has been read, and the start of an unfinished line.
+    read: u64,
+    unfinished: Vec<u8>,
+    last_look: Instant,
+    /// When a crash was first seen in the log.
+    crashed: Option<SystemTime>,
+    is_done: bool,
+}
+
+impl CrashWatch {
+    fn new(log: PathBuf, debugger_output: PathBuf, began: SystemTime) -> Self {
+        Self {
+            log,
+            debugger_output,
+            began,
+            read: 0,
+            unfinished: Vec::new(),
+            last_look: Instant::now(),
+            crashed: None,
+            is_done: false,
+        }
+    }
+
+    /// Whether the game crashed at least `wait` ago, and is still open. Only
+    /// looks about once a second, and only says so once.
+    fn found_stuck_game(&mut self, wait: Duration, is_open: impl FnOnce() -> bool) -> bool {
+        if self.is_done || self.last_look.elapsed() < Duration::from_secs(1) {
+            return false;
+        }
+        self.last_look = Instant::now();
+        // If the log can't be read now, try again at the next look.
+        let _ = self.read_new_lines();
+        let Some(crashed) = self.crashed else {
+            return false;
+        };
+        if crashed.elapsed().unwrap_or_default() < wait {
+            return false;
+        }
+        if self.was_another_program(crashed) {
+            self.crashed = None;
+            return false;
+        }
+        self.is_done = is_open();
+        self.is_done
+    }
+
+    /// Whether Wine's debugger says that the program that crashed wasn't the
+    /// game, but one such as a helper, which the game can go on without. The
+    /// debugger marks that program, such as `00000020 (D) C:\helper.exe`.
+    fn was_another_program(&self, crashed: SystemTime) -> bool {
+        // The log is only looked at every second, so the debugger could have
+        // started just before the crash was seen. Older output is about another
+        // crash.
+        if !changed_since(&self.debugger_output, crashed - Duration::from_secs(2)) {
+            return false;
+        }
+        let output = fs::read(&self.debugger_output).unwrap_or_default();
+        String::from_utf8_lossy(&output)
+            .lines()
+            .find(|line| line.contains(" (D) "))
+            .is_some_and(|line| !line.contains("JustCause3.exe"))
+    }
+
+    fn read_new_lines(&mut self) -> io::Result<()> {
+        // If more than this is new, the next look goes on from there.
+        const MOST: u64 = 4 * 1024 * 1024;
+        let mut log = fs::File::open(&self.log)?;
+        let details = log.metadata()?;
+        if details.modified()? < self.began {
+            return Ok(());
+        }
+        // The log was emptied, so everything in it is new.
+        if details.len() < self.read {
+            self.read = 0;
+            self.unfinished.clear();
+            self.crashed = None;
+        }
+        log.seek(SeekFrom::Start(self.read))?;
+        self.read += log.take(MOST).read_to_end(&mut self.unfinished)? as u64;
+        let Some(end) = self.unfinished.iter().rposition(|&byte| byte == b'\n') else {
+            return Ok(());
+        };
+        let lines: Vec<u8> = self.unfinished.drain(..=end).collect();
+        let lines = String::from_utf8_lossy(&lines);
+        if UNHANDLED.iter().any(|message| lines.contains(message)) {
+            self.crashed.get_or_insert_with(SystemTime::now);
+        }
+        Ok(())
+    }
+}
+
+/// Whether a file has changed since `time`. Some disks only save times to the
+/// second.
+fn changed_since(path: &Path, time: SystemTime) -> bool {
+    fs::metadata(path)
+        .and_then(|file| file.modified())
+        .is_ok_and(|changed| changed + Duration::from_secs(1) >= time)
+}
+
+/// Copies Wine's log to `folder`, named after the Mac's local time, and adds
+/// what Wine's debugger found. Then deletes the oldest copies there. Returns the
+/// new one.
+fn save_crash_log(log: &Path, debugger: Option<&[u8]>, folder: &Path) -> Result<PathBuf> {
+    let time = run(Command::new("/bin/date").arg("+%Y%m%d-%H%M%S"))?;
+    let saved = folder.join(format!("crash-{}.log", time.trim()));
+    fs::create_dir_all(folder).map_err(|error| failed("create", folder, error))?;
+    if let Err(error) = fs::copy(log, &saved) {
+        let _ = fs::remove_file(&saved);
+        return Err(failed("save", &saved, error));
+    }
+    if let Some(found) = debugger {
+        // Wine's log is still worth keeping if this can't be added.
+        let _ = fs::OpenOptions::new()
+            .append(true)
+            .open(&saved)
+            .and_then(|mut file| file.write_all(&[b"\n=== Wine's debugger ===\n", found].concat()));
+    }
+    // Their names are in order of time. The new one is always kept, even if the
+    // Mac's clock was ahead when the others were saved.
+    let mut others: Vec<_> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(|file| Some(file.ok()?.path()))
+        .filter(|path| *path != saved && is_crash_log(path))
+        .collect();
+    others.sort_unstable();
+    for old in others.iter().rev().skip(CRASH_LOGS - 1) {
+        let _ = fs::remove_file(old);
+    }
+    Ok(saved)
+}
+
+/// Whether a file has a name that `save_crash_log` gives, such as
+/// crash-20261227-143800.log. Anything else in that folder is left alone.
+fn is_crash_log(path: &Path) -> bool {
+    let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    let time = name
+        .strip_prefix("crash-")
+        .and_then(|name| name.strip_suffix(".log"))
+        .and_then(|time| time.split_once('-'));
+    let digits =
+        |text: &str, length| text.len() == length && text.bytes().all(|byte| byte.is_ascii_digit());
+    time.is_some_and(|(day, time)| digits(day, 8) && digits(time, 6))
+}
+
+/// Sets values in one key of a Wine registry file, and adds what's missing.
+/// `key` and `values` are written as in the file, where a backslash in a key's
+/// name is doubled. Everything else in the file stays as it was. Returns
+/// whether anything changed.
+pub fn set_registry_values(
+    file: &mut Vec<u8>,
+    key: &str,
+    values: &[(&str, &str)],
+    now: SystemTime,
+) -> bool {
+    // Wine doesn't care about the case of names.
+    let starts_with = |line: &[u8], start: &str| {
+        line.get(..start.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(start.as_bytes()))
+    };
+    let header = format!("[{key}]");
+    let found = lines_from(file, 0).find(|line| starts_with(&file[line.clone()], &header));
+    let Some(header) = found else {
+        if !file.ends_with(b"\n") {
+            file.push(b'\n');
+        }
+        // When the key was last changed: in seconds since 1970, then in tenths
+        // of a microsecond since 1601, as Windows counts.
+        let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let windows = (now.as_nanos() / 100) + 116_444_736_000_000_000;
+        let mut added = format!("\n{header} {}\n#time={windows:x}\n", now.as_secs());
+        for (name, value) in values {
+            added += &format!("\"{name}\"={value}\n");
+        }
+        file.extend_from_slice(added.as_bytes());
+        return true;
+    };
+    let mut changed = false;
+    for (name, value) in values {
+        let name = format!("\"{name}\"=");
+        let mut old: Option<Range<usize>> = None;
+        let mut end = header.end;
+        for line in lines_from(file, header.end) {
+            let text = file[line.clone()].trim_ascii_end();
+            // The next key.
+            if text.starts_with(b"[") {
+                break;
+            }
+            let text_end = line.start + text.len();
+            if let Some(old) = &mut old {
+                old.end = text_end;
+            } else if starts_with(text, &name) {
+                old = Some(line.start + name.len()..text_end);
+            }
+            // A long value can go on after a backslash at the end of a line.
+            if old.is_some() && !text.ends_with(b"\\") {
+                break;
+            }
+            // A blank line comes before the next key.
+            if !text.is_empty() {
+                end = line.end;
+            }
+        }
+        match old {
+            Some(old) if &file[old.clone()] == value.as_bytes() => continue,
+            Some(old) => {
+                file.splice(old, value.bytes());
+            }
+            None => {
+                let line_break = if file[..end].ends_with(b"\n") {
+                    ""
+                } else {
+                    "\n"
+                };
+                let added = format!("{line_break}{name}{value}\n");
+                file.splice(end..end, added.into_bytes());
+            }
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Where each line is, from `start` on, with its line break.
+fn lines_from(file: &[u8], start: usize) -> impl Iterator<Item = Range<usize>> {
+    let mut end = start;
+    file[start..]
+        .split_inclusive(|&byte| byte == b'\n')
+        .map(move |line| {
+            let start = end;
+            end += line.len();
+            start..end
+        })
 }
 
 /// Gives `each` the lines of one of Bridgeplay's settings files, if Bridgeplay
@@ -1334,14 +1810,19 @@ pub fn drew_after(log: &str, milliseconds: u128) -> bool {
         .any(|time| time >= milliseconds)
 }
 
+/// What Wine's log says when a program has crashed, rather than when something
+/// couldn't be loaded, which a program can carry on after.
+const UNHANDLED: [&str; 4] = [
+    "Unhandled page fault",
+    "Unhandled exception",
+    "Unhandled illegal instruction",
+    "Unhandled stack overflow",
+];
+
 /// Whether Wine's log has one of the messages that Bridgeplay counts as a crash,
 /// in its script's `wine_crash_pattern`.
 pub fn shows_crash(log: &str) -> bool {
-    const ANYWHERE: [&str; 7] = [
-        "Unhandled page fault",
-        "Unhandled exception",
-        "Unhandled illegal instruction",
-        "Unhandled stack overflow",
+    const ANYWHERE: [&str; 3] = [
         "err:module:import_dll",
         "err:module:LdrInitializeThunk",
         "wine client error",
@@ -1353,7 +1834,10 @@ pub fn shows_crash(log: &str) -> bool {
         "wine: failed",
     ];
     log.lines().any(|line| {
-        ANYWHERE.iter().any(|message| line.contains(message))
+        UNHANDLED
+            .iter()
+            .chain(&ANYWHERE)
+            .any(|message| line.contains(message))
             || AT_START.iter().any(|message| line.starts_with(message))
     })
 }
@@ -1651,6 +2135,31 @@ fn folder_id(path: &Path) -> Option<String> {
     ))
 }
 
+/// Swaps in a new version of a file, with the same permissions, so being
+/// interrupted can't leave it half-written.
+fn replace_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let permissions = fs::metadata(path)?.permissions();
+    let mut name = OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(".justonmac-{}", std::process::id()));
+    let partial = path.with_file_name(name);
+    let saved = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+        .and_then(|mut new| {
+            new.write_all(data)?;
+            new.set_permissions(permissions)?;
+            // The new version has to be on the disk before it's swapped in.
+            new.sync_all()
+        })
+        .and_then(|()| fs::rename(&partial, path));
+    if saved.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    saved
+}
+
 fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     let _ = fs::remove_file(path);
     fs::OpenOptions::new()
@@ -1670,6 +2179,26 @@ fn listen_for_stop() {
 
 /// Another program's environment, if it's this user's.
 pub fn environment(pid: c_int) -> Vec<Vec<u8>> {
+    process(pid).map(|process| process.env).unwrap_or_default()
+}
+
+/// How a process was started.
+struct Process {
+    path: PathBuf,
+    args: Vec<Vec<u8>>,
+    env: Vec<Vec<u8>>,
+}
+
+/// Whether a process's own name for its program is a Windows path, as it is for
+/// the Windows programs that Wine runs.
+fn is_windows_path(args: &[Vec<u8>]) -> bool {
+    args.first().is_some_and(|name| {
+        name.first().is_some_and(u8::is_ascii_alphabetic) && name[1..].starts_with(b":\\")
+    })
+}
+
+/// `None` if the process has ended, or belongs to another user.
+fn process(pid: c_int) -> Option<Process> {
     const CTL_KERN: c_int = 1;
     const KERN_PROCARGS2: c_int = 49;
     let name = [CTL_KERN, KERN_PROCARGS2, pid];
@@ -1687,20 +2216,20 @@ pub fn environment(pid: c_int) -> Vec<Vec<u8>> {
         )
     };
     if result != 0 || length < 4 {
-        return Vec::new();
+        return None;
     }
     data.truncate(length);
     // The number of arguments, the program's path, then the arguments and the
     // environment, each ending with a NUL. The path can have extra NULs after it.
     let count = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]).max(0) as usize;
     let mut items = data[4..].split(|&byte| byte == 0);
-    let _path = items.next();
-    items
-        .skip_while(|item| item.is_empty())
-        .skip(count)
-        .filter(|item| !item.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect()
+    let path = PathBuf::from(OsStr::from_bytes(items.next()?));
+    let mut items = items.skip_while(|item| item.is_empty()).map(<[u8]>::to_vec);
+    Some(Process {
+        path,
+        args: items.by_ref().take(count).collect(),
+        env: items.filter(|item| !item.is_empty()).collect(),
+    })
 }
 
 fn check(child: &mut Child) -> Result<Option<ExitStatus>> {

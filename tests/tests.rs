@@ -11,12 +11,12 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
 use just_on_mac::launcher::{
-    Launch, block_loader_links, drew_after, ended_well, environment, parse, shows_crash,
-    tool_folder, vsync_value,
+    Launch, Waits, block_loader_links, drew_after, ended_well, environment, parse,
+    set_registry_values, shows_crash, tool_folder, vsync_value,
 };
 use just_on_mac::*;
 
@@ -1116,6 +1116,8 @@ fn fake_launch(mac: &FakeMac, args: &[&Path]) -> Launch {
         bridgeplay,
         bridgeplay_data: mac.paths.bridgeplay_data.clone(),
         wine_servers: mac.home.join("wine/servers"),
+        crash_logs: mac.home.join("logs"),
+        waits: Waits::default(),
         args: args.iter().map(|arg| arg.into()).collect(),
         env,
     }
@@ -1919,6 +1921,541 @@ fn finds_the_crashes_that_bridgeplay_does_in_wines_log() {
     ] {
         assert!(!shows_crash(&format!("before\n{line}\nafter")), "{line}");
     }
+}
+
+/// A registry file as Wine saves it, with the crash settings Bridgeplay chooses.
+const REGISTRY: &str = r#"WINE REGISTRY Version 2
+;; All keys relative to REGISTRY\\Machine
+
+#arch=win64
+
+[Software\\Classes\\.a] 1796008537
+#time=1dd807911fbe890
+"Auto"="0"
+"Long"=hex:01,02,\
+  03,04
+
+[Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug] 1796008550
+#time=1dd807919d54b9c
+"Auto"="0"
+"Debugger"="winedbg --auto %ld %ld"
+
+[Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug\\Other] 1796008550
+#time=1dd807919d54b9c
+"Auto"="0"
+
+[Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug] 1796008550
+#time=1dd807919d55010
+"Auto"="0"
+"Debugger"="winedbg --auto %ld %ld"
+
+[Software\\Z] 1796008537
+#time=1dd807911fd08d8
+@="last"
+"#;
+
+const AE_DEBUG: &str = r"[Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug]";
+const AE_DEBUG_32: &str =
+    r"[Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug]";
+
+/// Wine's own debugger command, and the one that saves its output to a file.
+const WINES_DEBUGGER: &str = r#""Debugger"="winedbg --auto %ld %ld""#;
+const SAVED_DEBUGGER: &str =
+    r#""Debugger"="cmd /c winedbg --auto %ld %ld > C:\\windows\\temp\\justonmac-crash.txt 2>&1""#;
+
+/// The file with `Auto` on in one key, and everything else as it was.
+fn with_auto(registry: &str, key: &str) -> String {
+    let (before, after) = registry.split_once(key).unwrap();
+    let after = after.replacen(r#""Auto"="0""#, r#""Auto"="1""#, 1);
+    format!("{before}{key}{after}")
+}
+
+#[test]
+fn changes_only_the_registry_values_that_are_different() {
+    let key = AE_DEBUG.trim_matches(['[', ']']);
+    let values = [
+        ("Auto", r#""1""#),
+        ("Debugger", r#""winedbg --auto %ld %ld""#),
+    ];
+    let time = UNIX_EPOCH + Duration::from_secs(1_796_008_550);
+    let set_in = |registry: &str, key: &str| {
+        let mut file = registry.as_bytes().to_vec();
+        let changed = set_registry_values(&mut file, key, &values, time);
+        let file = String::from_utf8(file).unwrap();
+        assert_eq!(changed, file != registry);
+        assert!(!file.contains('\r'));
+        // Doing it again changes nothing.
+        let mut again = file.clone().into_bytes();
+        assert!(!set_registry_values(&mut again, key, &values, time));
+        assert_eq!(again, file.as_bytes());
+        file
+    };
+    let set = |registry: &str| set_in(registry, key);
+
+    // Only this key's value changes, not one of the same name elsewhere.
+    let expected = with_auto(REGISTRY, AE_DEBUG);
+    assert_ne!(expected, REGISTRY);
+    assert_eq!(set(REGISTRY), expected);
+    // One that's already right is left alone.
+    assert_eq!(set(&expected), expected);
+    // Wine doesn't care about the case of names.
+    let shouted = REGISTRY.replace("AeDebug]", "AEDEBUG]");
+    assert_eq!(set(&shouted), expected.replace("AeDebug]", "AEDEBUG]"));
+    // Another type, and a long value that goes on for another line.
+    let start = format!("{AE_DEBUG} 1796008550\n#time=1dd807919d54b9c\n");
+    for old in ["dword:00000000", "hex(1):30,00,\\\n  00,00", ""] {
+        let odd = REGISTRY.replace(
+            &format!("{start}\"Auto\"=\"0\"\n"),
+            &format!("{start}\"Auto\"={old}\n"),
+        );
+        assert_ne!(odd, REGISTRY);
+        assert_eq!(set(&odd), expected, "{old}");
+    }
+
+    // A missing value is added at the end of its key, after its last value.
+    let debugger = "\"Debugger\"=\"winedbg --auto %ld %ld\"\n";
+    let missing = REGISTRY.replace(&format!("{start}\"Auto\"=\"0\"\n"), &start);
+    let added = REGISTRY.replace(
+        &format!("{start}\"Auto\"=\"0\"\n{debugger}"),
+        &format!("{start}{debugger}\"Auto\"=\"1\"\n"),
+    );
+    assert_ne!(missing, REGISTRY);
+    assert_eq!(set(&missing), added);
+    // A key with no values, at the very end of the file, without a line break.
+    let empty = format!("WINE REGISTRY Version 2\n\n{AE_DEBUG} 1796008550\n#time=1");
+    assert_eq!(set(&empty), format!("{empty}\n\"Auto\"=\"1\"\n{debugger}"));
+
+    // A missing key is added after the others, with its time in both forms.
+    // Wine's own time for AeDebug above is from later in the same second.
+    let file = set_in(REGISTRY, r"Software\\New");
+    let new = "\n[Software\\\\New] 1796008550\n#time=1dd8079199b7700\n\"Auto\"=\"1\"\n";
+    assert_eq!(file, format!("{REGISTRY}{new}{debugger}"));
+}
+
+#[test]
+fn makes_wine_end_a_crashed_game_without_slowing_the_start() {
+    let mac = FakeMac::new();
+    let wine = FakeWine::new(&mac);
+    let pfx = wine.data.join("pfx");
+    let (system, user) = (pfx.join("system.reg"), pfx.join("user.reg"));
+    let reset = || {
+        write(&system, REGISTRY);
+        write(&user, "WINE REGISTRY Version 2\n");
+        fs::set_permissions(&system, fs::Permissions::from_mode(0o640)).unwrap();
+    };
+    let is_unchanged = || {
+        fs::read_to_string(&system).unwrap() == REGISTRY
+            && fs::read_to_string(&user).unwrap() == "WINE REGISTRY Version 2\n"
+    };
+    let expected = with_auto(&with_auto(REGISTRY, AE_DEBUG), AE_DEBUG_32)
+        .replace(WINES_DEBUGGER, SAVED_DEBUGGER);
+
+    // Wine would replace the files when it closes, so they're left alone while
+    // it's open, or while Bridgeplay is using them.
+    reset();
+    wine.server("-p30");
+    wine.uses_saved_command();
+    assert!(is_unchanged());
+    wine.server("-k");
+    let lock = fs::File::create(wine.data.join(".notproton-prefix.lock")).unwrap();
+    lock.lock().unwrap();
+    wine.uses_saved_command();
+    assert!(is_unchanged());
+    drop(lock);
+
+    // Changing them doesn't stop this start from using the saved command.
+    assert!(wine.uses_saved_command());
+    assert_eq!(fs::read_to_string(&system).unwrap(), expected);
+    let settings = fs::read_to_string(&user).unwrap();
+    assert!(settings.starts_with("WINE REGISTRY Version 2\n\n[Software\\\\Wine\\\\WineDbg] "));
+    assert!(settings.ends_with("\n\"ShowCrashDialog\"=dword:00000000\n"));
+    let mode = fs::metadata(&system).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
+    let names = fs::read_dir(&pfx).unwrap();
+    let names: Vec<_> = names.map(|file| file.unwrap().file_name()).collect();
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.to_string_lossy().contains("justonmac")),
+        "{names:?}"
+    );
+
+    // The next start has nothing to change, so the files aren't replaced.
+    let places = || [&system, &user].map(|path| fs::metadata(path).unwrap().ino());
+    let before = places();
+    assert!(wine.uses_saved_command());
+    assert_eq!(places(), before);
+
+    // The install check can start Wine for the game, so it does this first.
+    reset();
+    let check = [
+        Path::new("run"),
+        Path::new("/legacycompat/iscriptevaluator.exe"),
+        Path::new(r"legacycompat\list.vdf"),
+    ];
+    let check = fake_launch(&mac, &check);
+    check.run().unwrap();
+    reset();
+    save_command(&wine.start, &wine.command);
+    wine.asked();
+    check.run().unwrap();
+    assert_eq!(wine.asked(), "-p30\n");
+    assert_eq!(fs::read_to_string(&system).unwrap(), expected);
+    wine.server("-k");
+
+    // Something that isn't one of Wine's files is left alone.
+    write(&system, "REGEDIT4\n");
+    wine.uses_saved_command();
+    assert_eq!(fs::read_to_string(&system).unwrap(), "REGEDIT4\n");
+}
+
+#[test]
+fn bridgeplays_own_steps_keep_crashed_games_ending() {
+    let mac = FakeMac::new();
+    let game = game_dir(mac.steam()).join("JustCause3.exe");
+    let launch = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
+    // Bridgeplay's script changes the setting while Wine is open.
+    let original = format!(
+        "printf '%s\\r\\n' '[A\\AeDebug]' '\"Auto\"=\"0\"' '' '[B\\AeDebug]' '\"Auto\"=\"0\"' '' \\
+        > \"$STEAM_COMPAT_DATA_PATH/imported\"
+        {FAKE_BRIDGEPLAY}"
+    );
+    let script = launch.bridgeplay.join("run");
+    write_script(&script, &original);
+    let before = fs::read(&script).unwrap();
+    assert_eq!(launch.run().unwrap(), 0);
+    let data = mac.steam().join("steamapps/compatdata/225540");
+    assert_eq!(
+        fs::read_to_string(data.join("imported")).unwrap(),
+        ["[A\\AeDebug]", "[B\\AeDebug]"]
+            .map(|key| format!("{key}\r\n\"Auto\"=\"1\"\r\n{SAVED_DEBUGGER}\r\n\r\n"))
+            .concat()
+    );
+    assert_eq!(fs::read(&script).unwrap(), before);
+}
+
+const FAULT: &str = "wine: Unhandled page fault on execute access to 3FF0000000000000 at \
+                     address 3FF0000000000000 (thread 01b8), starting debugger...";
+
+/// Where Bridgeplay saves Wine's log.
+fn wine_log(mac: &FakeMac) -> PathBuf {
+    let folder = mac.paths.bridgeplay_data.join("launchers/225540");
+    fs::create_dir_all(&folder).unwrap();
+    folder.join("bridgeplay-wine.log")
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn keeps_wines_log_after_a_crash() {
+    let mac = FakeMac::new();
+    let wine = FakeWine::new(&mac);
+    let logs = &wine.start.crash_logs;
+    let log = wine_log(&mac);
+    let steps = || fs::read_to_string(wine.data.join("justonmac-launch.log")).unwrap();
+    let start = |script: &str| {
+        save_command(&wine.start, &wine.command_with(script));
+        let _ = fs::remove_dir_all(logs);
+        wine.start.run().unwrap();
+        names_in(logs)
+    };
+    let print = |text: &str| format!("echo '{text}' > '{}'", log.display());
+
+    // A game that ends well has nothing to keep.
+    assert!(start(&print("fine")).is_empty());
+    // A crash that Wine only mentions in its log, and one that only the exit
+    // code shows. The launcher's own log says where each one is.
+    for script in [print(FAULT), format!("{}; exit 139", print("odd"))] {
+        let names = start(&script);
+        assert_eq!(names.len(), 1, "{script}");
+        let saved = logs.join(&names[0]);
+        assert_eq!(fs::read(&saved).unwrap(), fs::read(&log).unwrap());
+        assert!(steps().contains(&format!("saved Wine's log as {}\n", saved.display())));
+    }
+    // What Wine's debugger found is added, but not if it's about an older crash.
+    let output = wine
+        .data
+        .join("pfx/drive_c/windows/temp/justonmac-crash.txt");
+    write(&output, "an older crash");
+    let saved = |script: &str| fs::read_to_string(logs.join(&start(script)[0])).unwrap();
+    assert_eq!(saved(&print(FAULT)), format!("{FAULT}\n"));
+    assert!(!output.exists());
+    let debug = format!("{}; echo backtrace > '{}'", print(FAULT), output.display());
+    assert_eq!(
+        saved(&debug),
+        format!("{FAULT}\n\n=== Wine's debugger ===\nbacktrace\n")
+    );
+    // If Wine never started, the log is from an older start.
+    let old = SystemTime::now() - Duration::from_secs(60);
+    write(&log, FAULT);
+    let file = fs::File::options().write(true).open(&log).unwrap();
+    file.set_modified(old).unwrap();
+    assert!(start("exit 1").is_empty());
+
+    // Bridgeplay's own start does the same.
+    let runs_out = |script: &str| {
+        let _ = fs::remove_dir_all(logs);
+        write_script(&wine.start.bridgeplay.join("run"), script);
+        let _ = fs::remove_file(wine.start.tool.join("launch"));
+        wine.start.run().unwrap();
+        names_in(logs).len()
+    };
+    assert_eq!(runs_out(&print("fine")), 0);
+    assert_eq!(runs_out(&print(FAULT)), 1);
+    assert_eq!(runs_out(&format!("{}; exit 3", print("odd"))), 1);
+
+    // If it can't be saved, the start still ends as usual.
+    let _ = fs::remove_dir_all(logs);
+    write(logs, "in the way");
+    save_command(&wine.start, &wine.command_with(&print(FAULT)));
+    assert_eq!(wine.start.run().unwrap(), 0);
+    assert!(steps().contains("couldn't save Wine's log: "));
+}
+
+#[test]
+fn keeps_only_the_newest_crash_logs() {
+    let mac = FakeMac::new();
+    let wine = FakeWine::new(&mac);
+    let logs = &wine.start.crash_logs;
+    for day in 10..22 {
+        write(&logs.join(format!("crash-200001{day}-120000.log")), "old");
+    }
+    // Other files, however similar their names, aren't this program's.
+    let others = ["crash-20000101-120000.txt", "crash-mine.log", "notes.log"];
+    for name in others {
+        write(&logs.join(name), "mine");
+    }
+    let print = format!("echo '{FAULT}' > '{}'", wine_log(&mac).display());
+    save_command(&wine.start, &wine.command_with(&print));
+    wine.start.run().unwrap();
+
+    let mut names = names_in(logs);
+    names.retain(|name| !others.contains(&name.as_str()));
+    assert_eq!(names.len(), 10, "{names:?}");
+    assert_eq!(names[0], "crash-20000113-120000.log");
+    assert_eq!(names[8], "crash-20000121-120000.log");
+    assert_eq!(
+        fs::read_to_string(logs.join(&names[9])).unwrap().trim(),
+        FAULT
+    );
+    assert!(others.iter().all(|name| logs.join(name).exists()));
+}
+
+/// Whether this Mac shows other programs' environments. Some, such as GitHub's
+/// macOS 15 ones, don't, so there the launcher can't find the game's processes.
+fn shows_environments(bash: &Path) -> bool {
+    let mut child = Command::new(bash)
+        .args(["-c", "sleep 5; :"])
+        .env("SHOWN", "yes")
+        .spawn()
+        .unwrap();
+    let is_shown = (0..100).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        environment(child.id() as i32).contains(&b"SHOWN=yes".to_vec())
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+    if !is_shown {
+        eprintln!("This Mac doesn't show other programs' environments, so this wasn't checked.");
+    }
+    is_shown
+}
+
+/// Starts a program that acts like one of Wine's, with `name` as its own name.
+/// It ignores requests to close, and ends by itself after about 30 seconds.
+fn stuck_program(bash: &Path, name: &str) -> String {
+    format!(
+        "exec -a '{name}' '{}' -c 'trap \"\" TERM; for i in {{1..300}}; do sleep 0.1; done'",
+        bash.display()
+    )
+}
+
+#[test]
+fn closes_a_crashed_game_that_stays_open() {
+    let mac = FakeMac::new();
+    let mut wine = FakeWine::new(&mac);
+    let bash = visible_bash(&mac);
+    if !shows_environments(&bash) {
+        return;
+    }
+    wine.start.waits.crashed = Duration::from_secs(1);
+    let log = wine_log(&mac);
+    let steps = || fs::read_to_string(wine.data.join("justonmac-launch.log")).unwrap();
+    // The log of the last start has a crash too, but isn't about this game.
+    write(&log, &format!("{FAULT}\n"));
+    let game = r"C:\games\JustCause3.exe";
+    let short_game = format!(
+        "(exec -a '{game}' '{}' -c 'sleep 4; exit 0')",
+        bash.display()
+    );
+    // Wine's debugger says that another program crashed, or something couldn't
+    // be loaded. The game goes on.
+    let output = wine
+        .data
+        .join("pfx/drive_c/windows/temp/justonmac-crash.txt");
+    fs::create_dir_all(output.parent().unwrap()).unwrap();
+    let debug = |program: &str| format!("echo '00000020 (D) {program}' > '{}'", output.display());
+    let helper = debug(r"C:\windows\system32\helper.exe");
+    let missing = "0024:err:module:import_dll Library a.dll not found";
+    for (line, then) in [(FAULT, helper.as_str()), (missing, "true")] {
+        let script = format!("echo '{line}' > '{}'; {then}; {short_game}", log.display());
+        save_command(&wine.start, &wine.command_with(&script));
+        wine.start.run().unwrap();
+        assert!(!steps().contains("stayed open"), "{line}");
+    }
+
+    // The game itself crashed, and nothing closes it.
+    fs::remove_dir_all(&wine.start.crash_logs).unwrap();
+    let game = stuck_program(&bash, game);
+    let script = format!(
+        "echo before > '{0}'; sleep 1.5; echo '{FAULT}' >> '{0}'; {1}; ({game})",
+        log.display(),
+        debug(r"S:\Just Cause 3\JustCause3.exe")
+    );
+    save_command(&wine.start, &wine.command_with(&script));
+    let began = std::time::Instant::now();
+    assert_ne!(wine.start.run().unwrap(), 0);
+    assert!(began.elapsed() < Duration::from_secs(20));
+    assert!(steps().contains("the game crashed but stayed open"));
+    assert_eq!(names_in(&wine.start.crash_logs).len(), 1);
+    // Bridgeplay does all of its steps next time.
+    assert!(!wine.start.tool.join("launch").exists());
+    assert!(!wine.data.join("bridgeplay-last-launch").exists());
+}
+
+#[test]
+fn closes_wine_if_bridgeplays_script_waits_forever() {
+    let mac = FakeMac::new();
+    let mut wine = FakeWine::new(&mac);
+    let bash = visible_bash(&mac);
+    if !shows_environments(&bash) {
+        return;
+    }
+    wine.start.waits.crashed = Duration::from_secs(1);
+    wine.start.waits.closing = Duration::from_secs(1);
+    // Like Bridgeplay's script, this waits for Wine after it's told to stop,
+    // then saves that Steam stopped the game.
+    let script = format!(
+        "export WINEPREFIX=\"$STEAM_COMPAT_DATA_PATH/pfx\"
+        trap 'touch \"$STEAM_COMPAT_DATA_PATH/asked\"' TERM
+        ({}) & game=$!
+        echo '{FAULT}' > '{}'
+        while kill -0 $game 2>/dev/null; do sleep 0.05; done
+        echo code=stopped_from_steam > \"$STEAM_COMPAT_DATA_PATH/bridgeplay-last-launch\"
+        touch \"$STEAM_COMPAT_DATA_PATH/finished\"
+        exit 143",
+        stuck_program(&bash, r"C:\games\JustCause3.exe"),
+        wine_log(&mac).display()
+    );
+    write_script(&wine.start.bridgeplay.join("run"), &script);
+
+    // A game in another prefix, and a program in this one that isn't Wine's.
+    let other = |name: &str, prefix: &Path| {
+        Command::new("/bin/bash")
+            .args(["-c", &stuck_program(&bash, name)])
+            .env("WINEPREFIX", prefix)
+            .spawn()
+            .unwrap()
+    };
+    let mut others = [
+        other(r"C:\games\JustCause3.exe", Path::new("/games/other/pfx")),
+        other("about-wine", &wine.data.join("pfx")),
+    ];
+    let began = std::time::Instant::now();
+    let code = wine.start.run();
+    let took = began.elapsed();
+    let are_open = others
+        .each_mut()
+        .map(|other| other.try_wait().unwrap().is_none());
+    for other in &mut others {
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+    assert_eq!(code.unwrap(), 143);
+    assert!(took < Duration::from_secs(20));
+    assert_eq!(are_open, [true, true]);
+    // The script was asked first, and could finish by itself once Wine closed.
+    assert!(wine.data.join("asked").exists() && wine.data.join("finished").exists());
+    let steps = fs::read_to_string(wine.data.join("justonmac-launch.log")).unwrap();
+    assert!(steps.contains("the game crashed but stayed open"));
+    assert!(steps.contains("Wine didn't close, closing its programs"));
+    assert!(!steps.contains("closing everything"));
+    assert_eq!(names_in(&wine.start.crash_logs).len(), 1);
+    // This was a crash, so Bridgeplay does all of its steps next time.
+    assert!(!wine.data.join("bridgeplay-last-launch").exists());
+}
+
+#[test]
+fn guards_the_game_however_its_frames_are_limited() {
+    let mac = FakeMac::new();
+    let game = game_dir(mac.steam()).join("JustCause3.exe");
+    let start = || fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
+    let tool = mac.home.join(LAUNCHER_TOOL);
+    let (pacer, guard) = (tool.join("pacer.dylib"), tool.join("guard.dylib"));
+    let libraries = |launch: Launch| {
+        let launch = launch.with_frame_pacer().with_crash_guard();
+        launch
+            .env
+            .get(OsStr::new("STEAM_DYLD_INSERT_LIBRARIES"))
+            .map(|libraries| libraries.to_str().unwrap().to_string())
+    };
+    let guard_only = Some(guard.display().to_string());
+    let both = Some(format!("{}:{}", pacer.display(), guard.display()));
+
+    assert_eq!(libraries(start()), both);
+    // It's a real library, for both kinds of Mac.
+    let saved = fs::read(&guard).unwrap();
+    assert_eq!(&saved[..4], &[0xca, 0xfe, 0xba, 0xbe]);
+    for (option, expected) in [
+        ("BRIDGEPLAY_VSYNC=1", &both),
+        ("BRIDGEPLAY_FRAMEGEN=2", &guard_only),
+        ("BRIDGEPLAY_SUSTAINED=1", &guard_only),
+        ("BRIDGEPLAY_FPS_LIMIT=60", &guard_only),
+        ("NOTPROTON_FPS_LIMIT=display", &guard_only),
+        ("BRIDGEPLAY_FPS_LIMIT_OFF=1", &guard_only),
+    ] {
+        let mut launch = start();
+        let (name, value) = option.split_once('=').unwrap();
+        launch.env.insert(name.into(), value.into());
+        assert_eq!(&libraries(launch), expected, "{option}");
+    }
+    // After Steam's own overlay, which is kept.
+    let mut overlay = start();
+    let name = OsString::from("STEAM_DYLD_INSERT_LIBRARIES");
+    overlay.env.insert(name, "/steam/a.dylib".into());
+    let with_overlay = format!("/steam/a.dylib:{}", both.as_ref().unwrap());
+    assert_eq!(libraries(overlay), Some(with_overlay));
+    // An older or damaged copy is replaced.
+    write(&guard, "old");
+    assert_eq!(libraries(start()), both);
+    assert_eq!(fs::read(&guard).unwrap(), saved);
+
+    // Steam's install check, and other games, are left alone.
+    let check = [
+        Path::new("run"),
+        Path::new("/legacycompat/iscriptevaluator.exe"),
+    ];
+    assert_eq!(libraries(fake_launch(&mac, &check)), None);
+    let mut other = start();
+    let id = OsString::from("STEAM_COMPAT_APP_ID");
+    other.env.insert(id, "1234".into());
+    assert_eq!(libraries(other), None);
+
+    // If neither can be saved, the game still starts.
+    fs::remove_file(&pacer).unwrap();
+    fs::remove_file(&guard).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o555)).unwrap();
+    let unsaved = libraries(start());
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(unsaved, None);
 }
 
 #[test]
