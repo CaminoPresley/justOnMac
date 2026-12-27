@@ -1,8 +1,10 @@
-"""Tests for the tools that measure load times and frame rates. They never use
-the real Steam or game, and don't open anything."""
+"""Tests for the tools that measure load times and frame rates, and test the
+crash guard. They never use the real Steam or game, and don't open anything."""
 
 import importlib.util
 import json
+import re
+import struct
 import os
 import sys
 import tempfile
@@ -30,6 +32,8 @@ def load(name):
 
 load_times = load("load-times")
 fps = load("fps")
+guard_test = load("guard-test")
+GUARD = (TOOLS.parent / "program/code/guard.m").read_text()
 
 RUN_LOG = """=== bridgeplay run Mon Nov 30 20:58:52 CST 2026 ===
 verb=run
@@ -498,6 +502,53 @@ class Game(unittest.TestCase):
                 self.assertEqual(saved["conditions"], {"power": "battery"})
                 datetime.strptime(saved["saved"], "%Y-%m-%d %H:%M:%S")
                 self.assertIsNone(game.baseline("load", {}))
+
+
+class GuardTest(unittest.TestCase):
+    """The stand-in for the game must have what guard.m checks for, where it
+    checks, or tools/guard-test.py would test nothing."""
+
+    def constant(self, name):
+        return int(re.search(rf"#define {name} (0x[0-9a-f]+)u", GUARD).group(1), 16)
+
+    def code(self, name):
+        found = re.search(rf"{name}\[\] = \{{([^}}]*)\}}", GUARD).group(1)
+        return bytes(int(byte, 16) for byte in found.replace(",", " ").split())
+
+    def at(self, program, rva, size):
+        """The bytes at rva in the stand-in, as Wine would map them."""
+        pe = struct.unpack_from("<I", program, 0x3C)[0]
+        count = struct.unpack_from("<H", program, pe + 6)[0]
+        sections = pe + 24 + struct.unpack_from("<H", program, pe + 20)[0]
+        for index in range(count):
+            _, virtual_size, start, raw_size, raw = struct.unpack_from("<8sIIII", program, sections + 40 * index)
+            if start <= rva < start + virtual_size:
+                self.assertLessEqual(rva + size, start + raw_size)
+                return program[raw + rva - start : raw + rva - start + size]
+        self.fail(f"nothing at {rva:#x}")
+
+    def test_matches_what_the_guard_checks(self):
+        program = guard_test.program("crash")
+        pe = struct.unpack_from("<I", program, 0x3C)[0]
+        self.assertEqual(struct.unpack_from("<I", program, pe + 8)[0], self.constant("STAMP"))
+        self.assertEqual(struct.unpack_from("<I", program, pe + 24 + 56)[0], self.constant("IMAGE_SIZE"))
+        self.assertEqual(struct.unpack_from("<Q", program, pe + 24 + 24)[0], 0x140000000)
+        for rva, code in (("CHECK", "check_code"), ("CALL", "call_code"), ("SKIP", "skip_code")):
+            expected = self.code(code)
+            self.assertEqual(self.at(program, self.constant(rva), len(expected)), expected, rva)
+
+    def test_calls_through_the_slot_after_a_short_table(self):
+        program = guard_test.program("crash")
+        table = 0x1422FE200 - 0x140000000
+        slot = self.constant("SLOT")
+        self.assertEqual(struct.unpack("<Q", self.at(program, table + slot, 8))[0], 0x3FF0000000000000)
+
+    def test_other_builds_differ_only_where_meant(self):
+        crash, other_build, other_crash = (guard_test.program(kind) for kind in ("crash", "other build", "other crash"))
+        pe = struct.unpack_from("<I", crash, 0x3C)[0]
+        self.assertEqual(struct.unpack_from("<I", other_build, pe + 8)[0], self.constant("STAMP") + 1)
+        self.assertEqual(len(crash), len(other_build))
+        self.assertNotEqual(crash, other_crash)
 
 
 if __name__ == "__main__":
