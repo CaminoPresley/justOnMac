@@ -1069,6 +1069,8 @@ impl Launch {
         let mut last_look = Instant::now();
         let mut watch = CrashWatch::new(self.wine_log_file(), self.debugger_output(), began);
         let mut crashed = false;
+        // When the game was first seen to have crashed and closed.
+        let mut crash_closed = None;
         let status = loop {
             if server.is_none()
                 && let Wine::Open(socket) = self.wine_server()
@@ -1095,14 +1097,25 @@ impl Launch {
                 game_pid = None;
                 game_quit = true;
             }
-            // Once the game has quit, Wine is closed above, whatever ended it.
+            // Once the game has quit, Wine is closed above, whatever ended it. But
+            // that can fail, and a Mac that doesn't show the game's process never
+            // gets there. So if the program this started stays open after a crash,
+            // it's stuck too. The log is still looked at after that, so this only
+            // counts once.
             let found = watch.look(self.waits.crashed, || game_pid.is_some());
+            let is_stuck = match found {
+                Some(Crash::GameStuck) => true,
+                Some(Crash::GameClosed) => {
+                    let since: &mut Instant = crash_closed.get_or_insert_with(Instant::now);
+                    !crashed && since.elapsed() >= self.waits.closing
+                }
+                _ => false,
+            };
             if let Some(found) = found
-                && found != Crash::GameClosed
+                && (is_stuck || found == Crash::Unknown)
             {
                 self.log(found.step());
             }
-            let is_stuck = found == Some(Crash::GameStuck);
             if is_stuck {
                 crashed = true;
                 self.keep_crash_log(began, false);
@@ -1111,7 +1124,10 @@ impl Launch {
             if stop || is_stuck {
                 self.log("stopping");
                 was_stopped |= stop;
-                self.stop_game();
+                // After a crash, another session could have started the game since.
+                if stop || self.is_open(server.as_deref()) {
+                    self.stop_game();
+                }
                 self.close_wine(recorded, server.as_deref());
                 stopped = Some(Instant::now());
             }
@@ -1339,6 +1355,8 @@ impl Launch {
         let folder = self
             .copy_bridgeplay()
             .unwrap_or_else(|| self.bridgeplay.clone());
+        // Only watch a game process this launch starts, not one left over.
+        let old_games = self.game_processes();
         let began = SystemTime::now();
         let mut game = self
             .bridgeplay_command(&folder)
@@ -1352,13 +1370,29 @@ impl Launch {
         let mut was_stopped = false;
         let mut watch = CrashWatch::new(self.wine_log_file(), self.debugger_output(), began);
         let mut crashed = false;
-        // When the script was first asked to close the game, the Wine server that
-        // was open then, and how many of the steps below have been taken since,
-        // if it's stuck.
-        let mut closing = None;
+        // The game's Wine server. Bridgeplay can close other ones before it starts
+        // the game, so this is the one that's open once the script has saved the
+        // command, just before it starts the game, or while the game is open. Only
+        // this one's programs are ever closed.
         let mut server = None;
+        let mut last_look = Instant::now();
+        // When the script had to start closing, and how many of the steps below
+        // have been taken since, if it's stuck.
+        let mut closing = None;
         let mut forced = 0;
         let status = loop {
+            // Once this is closing, a new server could be another session's.
+            if server.is_none() && closing.is_none() {
+                let mut has_started = record.exists();
+                if !has_started && last_look.elapsed() > Duration::from_millis(500) {
+                    let games = self.game_processes();
+                    has_started = games.iter().any(|pid| !old_games.contains(pid));
+                    last_look = Instant::now();
+                }
+                if has_started && let Wine::Open(socket) = self.wine_server() {
+                    server = Some(socket);
+                }
+            }
             let found = if closing.is_none() {
                 watch.look(self.waits.crashed, || !self.game_processes().is_empty())
             } else {
@@ -1377,15 +1411,21 @@ impl Launch {
             let stop = STOP.swap(false, Ordering::Relaxed);
             if stop || has_crashed {
                 was_stopped |= stop;
-                if closing.is_none() {
-                    closing = Some(Instant::now());
-                    if let Wine::Open(socket) = self.wine_server() {
-                        server = Some(socket);
-                    }
+                closing.get_or_insert_with(Instant::now);
+                // The script closes whichever Wine is open when it's asked to stop.
+                // After a crash, that could be another session's.
+                let is_safe = match self.wine_server() {
+                    Wine::Closed => true,
+                    Wine::Open(open) => server.as_ref() == Some(&open),
+                    Wine::Unknown => false,
+                };
+                if stop || is_safe {
+                    // SAFETY: this process hasn't been waited for, so its number
+                    // can't belong to another one.
+                    unsafe { kill(game.id() as c_int, SIGTERM) };
+                } else {
+                    self.log("the open Wine isn't known to be the game's, leaving it open");
                 }
-                // SAFETY: this process hasn't been waited for, so its number
-                // can't belong to another one.
-                unsafe { kill(game.id() as c_int, SIGTERM) };
             }
             // The script waits for Wine to close, however long that takes. If
             // that's too long, close Wine's programs, so that it can go on. If
@@ -1619,8 +1659,7 @@ impl CrashWatch {
     }
 
     /// Whether Wine's debugger says that the game is the program that crashed.
-    /// It marks that program, such as `00000020 (D) C:\helper.exe`, near the end
-    /// of its output. `None` if it hasn't written that whole line.
+    /// `None` if it hasn't said which one did.
     fn was_the_game(&self, crashed: SystemTime) -> Option<bool> {
         // The log is only looked at every second, so the debugger could have
         // started just before the crash was seen. Older output is about another
@@ -1629,10 +1668,7 @@ impl CrashWatch {
             return None;
         }
         let output = fs::read(&self.debugger_output).ok()?;
-        String::from_utf8_lossy(&output)
-            .split_inclusive('\n')
-            .find(|line| line.contains(" (D) ") && line.ends_with('\n'))
-            .map(|line| line.contains("JustCause3.exe"))
+        names_the_game(&String::from_utf8_lossy(&output))
     }
 
     fn read_new_lines(&mut self) -> io::Result<()> {
@@ -1934,6 +1970,20 @@ pub fn shows_crash(log: &str) -> bool {
             .any(|message| line.contains(message))
             || AT_START.iter().any(|message| line.starts_with(message))
     })
+}
+
+/// Whether the output of Wine's debugger says that the game is the program that
+/// crashed. It marks that program, such as `00000020 (D) C:\helper.exe`, near the
+/// end. Only the file's own name counts, not its folders. `None` if there's no
+/// whole line like that yet.
+pub fn names_the_game(output: &str) -> Option<bool> {
+    let program = output.split_inclusive('\n').find_map(|line| {
+        let (id, program) = line.strip_suffix('\n')?.split_once(" (D) ")?;
+        let is_id = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+        is_id.then(|| program.trim_end())
+    })?;
+    let name = program.rsplit(['\\', '/']).next()?;
+    Some(name.eq_ignore_ascii_case("JustCause3.exe"))
 }
 
 /// Whether the exit code of a game that Steam didn't stop fits one that ended

@@ -16,7 +16,7 @@ use std::{env, fs, thread};
 
 use just_on_mac::launcher::{
     ASK_ABOUT_CRASHES, Launch, START, Waits, block_loader_links, drew_after, ended_well,
-    environment, parse, set_registry_values, shows_crash, tool_folder, vsync_value,
+    environment, names_the_game, parse, set_registry_values, shows_crash, tool_folder, vsync_value,
 };
 use just_on_mac::*;
 
@@ -1923,6 +1923,42 @@ fn finds_the_crashes_that_bridgeplay_does_in_wines_log() {
     }
 }
 
+#[test]
+fn knows_which_program_wines_debugger_says_crashed() {
+    let output = |program: &str| {
+        format!(
+            "Backtrace:\nThreads:\n00000038 C:\\a (D) b\\services.exe\n\t0000003c    0\n\
+             00000020 (D) {program}\n\t00000024    0 <==\n"
+        )
+    };
+    for program in [
+        r"S:\Just Cause 3\JustCause3.exe",
+        r"C:\games (D) \justcause3.EXE",
+        "S:/Just Cause 3/JustCause3.exe",
+        "JustCause3.exe",
+        "S:\\JustCause3.exe\r",
+    ] {
+        assert_eq!(names_the_game(&output(program)), Some(true), "{program}");
+    }
+    for program in [
+        r"C:\JustCause3.exe.backup\helper.exe",
+        r"C:\JustCause3.exe\helper.exe",
+        r"C:\games\OtherJustCause3.exe",
+        r"C:\games\JustCause3.exe.exe",
+        r"C:\windows\system32\helper.exe",
+    ] {
+        assert_eq!(names_the_game(&output(program)), Some(false), "{program}");
+    }
+    // It hasn't said which one yet, or is still writing the line.
+    for output in [
+        "",
+        "00000020 C:\\JustCause3.exe\n",
+        "00000020 (D) C:\\JustCause3.exe",
+    ] {
+        assert_eq!(names_the_game(output), None, "{output}");
+    }
+}
+
 /// A registry file as Wine saves it, with the crash settings Bridgeplay chooses.
 const REGISTRY: &str = r#"WINE REGISTRY Version 2
 ;; All keys relative to REGISTRY\\Machine
@@ -2367,14 +2403,21 @@ fn closes_a_crashed_game_that_stays_open() {
     fs::remove_dir_all(&wine.start.crash_logs).unwrap();
     let game = stuck_program(&bash, game);
     let script = format!(
-        "echo before > '{0}'; sleep 1.5; echo '{FAULT}' >> '{0}'; (sleep 3; {1}) & ({game})",
+        "{2} -p30; echo before > '{0}'; sleep 1.5; echo '{FAULT}' >> '{0}'; (sleep 3; {1}) &
+        ({game}) & echo $! > '{3}'; wait $!",
         log.display(),
-        debug(r"S:\Just Cause 3\JustCause3.exe")
+        debug(r"S:\Just Cause 3\JustCause3.exe"),
+        wine.folder.join("server").display(),
+        wine.data.join("game").display()
     );
     save_command(&wine.start, &wine.command_with(&script));
     let began = std::time::Instant::now();
     assert_ne!(wine.start.run().unwrap(), 0);
     assert!(began.elapsed() < Duration::from_secs(20));
+    // The game and its Wine were both closed.
+    let game = fs::read_to_string(wine.data.join("game")).unwrap();
+    assert!(environment(game.trim().parse().unwrap()).is_empty());
+    assert_eq!(wine.asked(), "-p30\n-k\n");
     let steps = steps();
     assert!(steps.contains(unknown) && steps.contains("the game crashed but stayed open"));
     assert_eq!(names_in(&wine.start.crash_logs).len(), 1);
@@ -2486,13 +2529,15 @@ fn closes_wine_if_bridgeplays_script_waits_after_the_game_crashed() {
     fs::remove_file(&finished).unwrap();
 
     // The game crashed and closed, but one of Wine's own programs didn't, and
-    // the script waits for it.
+    // the script waits for it. The game was never seen, but the script saved its
+    // command, so the Wine that was open then is the game's.
     fs::remove_dir_all(&wine.start.crash_logs).unwrap();
     let program = mac.home.join("wine64");
     fs::copy(&bash, &program).unwrap();
     let hung = format!(
         "export WINEPREFIX=\"$STEAM_COMPAT_DATA_PATH/pfx\"
         trap : TERM
+        : > \"$JUSTONMAC_RECORD\"
         ({}) & program=$!
         echo '{FAULT}' > '{}'
         {SAY_THE_GAME_CRASHED}
@@ -2565,6 +2610,112 @@ fn never_closes_a_new_session_for_a_script_that_waits_forever() {
     let steps = fs::read_to_string(wine.data.join("justonmac-launch.log")).unwrap();
     assert!(steps.contains("Bridgeplay's script didn't end, closing it"));
     assert!(!steps.contains("closed its programs") && !steps.contains("closed everything"));
+}
+
+#[test]
+fn leaves_a_wine_that_replaced_the_crashed_games_open() {
+    let mac = FakeMac::new();
+    let mut wine = FakeWine::new(&mac);
+    let bash = visible_bash(&mac);
+    if !shows_environments(&bash) {
+        return;
+    }
+    wine.start.waits.crashed = Duration::from_secs(1);
+    wine.start.waits.closing = Duration::from_secs(1);
+    // The game crashes and its Wine closes, then another session starts with the
+    // same files, all before the launcher can know about the crash. Like
+    // Bridgeplay's script, this one closes any Wine if it's told to stop.
+    let script = format!(
+        "export WINEPREFIX=\"$STEAM_COMPAT_DATA_PATH/pfx\"
+        trap 'touch \"$STEAM_COMPAT_DATA_PATH/asked\"; \"{server}\" -k' TERM
+        ({game}) & game=$!
+        sleep 3
+        kill -9 $game
+        '{server}' -k
+        '{server}' -p30
+        ({program}) > /dev/null 2>&1 &
+        echo $! > \"$STEAM_COMPAT_DATA_PATH/new\"
+        echo '{FAULT}' > '{log}'
+        {SAY_THE_GAME_CRASHED}
+        for i in {{1..600}}; do sleep 0.05; done",
+        server = wine.folder.join("server").display(),
+        program = stuck_program(&bash, r"C:\games\JustCause3.exe"),
+        game = stuck_program(&bash, r"C:\games\JustCause3.exe"),
+        log = wine_log(&mac).display(),
+    );
+    write_script(&wine.start.bridgeplay.join("run"), &script);
+    assert!(wine.server("-p30"));
+    let began = std::time::Instant::now();
+    let code = wine.start.run();
+    let took = began.elapsed();
+    let new = fs::read_to_string(wine.data.join("new")).unwrap();
+    // This fails if the program has already closed.
+    let closed = Command::new("/bin/kill")
+        .args(["-9", new.trim()])
+        .status()
+        .unwrap();
+    assert!(closed.success() && wine.is_running());
+    // Only the script was closed, and without asking it.
+    assert_eq!(code.unwrap(), 137);
+    assert!(!wine.data.join("asked").exists());
+    assert!(took < Duration::from_secs(25));
+    let steps = fs::read_to_string(wine.data.join("justonmac-launch.log")).unwrap();
+    assert!(steps.contains("isn't known to be the game's, leaving it open"));
+    assert!(!steps.contains("closed its programs") && !steps.contains("closed everything"));
+}
+
+/// macOS never shows the environments of its own programs, such as /bin/bash.
+/// So with one of those as the game, every Mac acts like the ones that hide all
+/// of them.
+#[test]
+fn closes_a_crashed_game_that_this_mac_does_not_show() {
+    let mac = FakeMac::new();
+    let mut wine = FakeWine::new(&mac);
+    wine.start.waits.crashed = Duration::from_secs(1);
+    wine.start.waits.closing = Duration::from_secs(2);
+    let server = wine.folder.join("server");
+    let server = server.display();
+    let game = stuck_program(Path::new("/bin/bash"), r"C:\games\JustCause3.exe");
+    let steps = wine.data.join("justonmac-launch.log");
+    // The second time, another session's Wine has replaced the game's before the
+    // crash is noticed.
+    for replace in ["", "replace"] {
+        let _ = fs::remove_file(&steps);
+        let _ = fs::remove_dir_all(&wine.start.crash_logs);
+        let replace = match replace {
+            "" => String::new(),
+            _ => format!("sleep 0.5; {server} -k; {server} -p30"),
+        };
+        let script = format!(
+            "export STEAM_COMPAT_DATA_PATH='{}'
+            {server} -p30
+            {replace}
+            echo '{FAULT}' > '{}'
+            {SAY_THE_GAME_CRASHED}
+            {game}",
+            wine.data.display(),
+            wine_log(&mac).display(),
+        );
+        save_command(&wine.start, &wine.command_with(&script));
+        let began = std::time::Instant::now();
+        // Closing Wine doesn't end this program, so it's closed after that.
+        assert_eq!(wine.start.run().unwrap(), 137);
+        assert!(began.elapsed() < Duration::from_secs(20));
+        let steps = fs::read_to_string(&steps).unwrap();
+        // It had time to close by itself, and this is only done once.
+        assert_eq!(steps.matches("the game crashed, closing Wine").count(), 1);
+        assert_eq!(steps.matches("stopping").count(), 1);
+        assert!(!steps.contains("game quit"));
+        assert_eq!(names_in(&wine.start.crash_logs).len(), 1);
+        assert!(!wine.start.tool.join("launch").exists());
+        if replace.is_empty() {
+            assert_eq!(wine.asked(), "-p30\n-k\n");
+            assert!(!wine.is_running());
+        } else {
+            assert_eq!(wine.asked(), "-p30\n-k\n-p30\n");
+            assert!(wine.is_running());
+        }
+    }
 }
 
 #[test]
