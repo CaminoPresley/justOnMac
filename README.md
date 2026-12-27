@@ -79,6 +79,11 @@ For the best speed, plug in your Mac and turn off Low Power Mode.
   something seems broken, add `BRIDGEPLAY_FULL_LAUNCH=1 %command%` to the launch
   options once, to run every step. The game can still get stuck before its first
   frame. If that happens, press **Stop** in Steam and try again.
+- The game can crash by itself. justOnMac gets it past one crash in the game's
+  own code. After any other crash, the game closes within seconds, and
+  justOnMac saves a report in `~/Library/Logs/justOnMac`. Please
+  [open an issue](https://github.com/JosiahHands/justOnMac/issues) with the
+  newest one.
 - It's [unclear](https://github.com/raymondchins/Bridgeplay/blob/v0.7.74/docs/GPTK-LICENSE.md)
   whether Apple's Game Porting Toolkit license covers playing games.
 - Setup has worked on one Mac with v0.1.0. The app's window hasn't been used for
