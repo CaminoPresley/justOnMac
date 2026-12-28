@@ -2322,6 +2322,15 @@ fn keeps_only_the_newest_crash_logs() {
 /// Whether this Mac shows other programs' environments. Some, such as GitHub's
 /// macOS 15 ones, don't, so there the launcher can't find the game's processes.
 fn shows_environments(bash: &Path) -> bool {
+    let is_shown = environment_is_shown(bash);
+    if !is_shown {
+        eprintln!("This Mac doesn't show other programs' environments, so this wasn't checked.");
+    }
+    is_shown
+}
+
+/// Whether this Mac shows the environment of a program run with `bash`.
+fn environment_is_shown(bash: &Path) -> bool {
     let mut child = Command::new(bash)
         .args(["-c", "sleep 5; :"])
         .env("SHOWN", "yes")
@@ -2333,9 +2342,6 @@ fn shows_environments(bash: &Path) -> bool {
     });
     child.kill().unwrap();
     child.wait().unwrap();
-    if !is_shown {
-        eprintln!("This Mac doesn't show other programs' environments, so this wasn't checked.");
-    }
     is_shown
 }
 
@@ -2669,6 +2675,11 @@ fn leaves_a_wine_that_replaced_the_crashed_games_open() {
 /// of them.
 #[test]
 fn closes_a_crashed_game_that_this_mac_does_not_show() {
+    // Some Macs, such as ones with System Integrity Protection off, show them.
+    if environment_is_shown(Path::new("/bin/bash")) {
+        eprintln!("This Mac shows the environments of its own programs, so this wasn't checked.");
+        return;
+    }
     let mac = FakeMac::new();
     let mut wine = FakeWine::new(&mac);
     wine.start.waits.crashed = Duration::from_secs(1);
@@ -2704,10 +2715,15 @@ fn closes_a_crashed_game_that_this_mac_does_not_show() {
         assert!(began.elapsed() < Duration::from_secs(20));
         let steps = fs::read_to_string(&steps).unwrap();
         // It had time to close by itself, and this is only done once.
-        assert_eq!(steps.matches("the game crashed, closing Wine").count(), 1);
-        assert_eq!(steps.matches("stopping").count(), 1);
-        assert!(!steps.contains("game quit"));
-        assert_eq!(names_in(&wine.start.crash_logs).len(), 1);
+        let case = format!("{replace:?}:\n{steps}");
+        assert_eq!(
+            steps.matches("the game crashed, closing Wine").count(),
+            1,
+            "{case}"
+        );
+        assert_eq!(steps.matches("stopping").count(), 1, "{case}");
+        assert!(!steps.contains("game quit"), "{case}");
+        assert_eq!(names_in(&wine.start.crash_logs).len(), 1, "{case}");
         assert!(!wine.start.tool.join("launch").exists());
         if !replace.contains(" -k") {
             assert_eq!(wine.asked(), "-p30\n-k\n");
