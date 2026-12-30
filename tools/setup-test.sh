@@ -161,6 +161,8 @@ status=0
 wait_for 240 logged "Using graphics API vulkan" || status=1
 [ "$status" = 1 ] || wait_for 60 logged "Loaded SWF version" || status=1
 # It has to keep running, not crash as soon as it draws.
+# Its window stays blank here, because these Macs need a graphics setting that
+# this doesn't change, so this only checks that it runs.
 sleep 15
 picture "3-game"
 if ! pgrep -f "JustCause3.exe --graphics" > /dev/null; then

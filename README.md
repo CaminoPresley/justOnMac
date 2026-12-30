@@ -86,8 +86,8 @@ For the best speed, plug in your Mac and turn off Low Power Mode.
   newest one.
 - It's [unclear](https://github.com/raymondchins/Bridgeplay/blob/v0.7.74/docs/GPTK-LICENSE.md)
   whether Apple's Game Porting Toolkit license covers playing games.
-- Setup has worked on one Mac with v0.1.0. The app's window hasn't been used for
-  a full setup yet.
+- Each release is tested with a first setup on a new virtual Mac, using a stand-in
+  for the game. The app's window hasn't been used for a full setup yet.
 
 ## Supported Macs
 

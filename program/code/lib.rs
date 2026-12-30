@@ -24,13 +24,15 @@ use ed25519_compact::{PublicKey, Signature};
 /// Errors are messages to show the user.
 pub type Result<T> = std::result::Result<T, String>;
 
-// To change the Bridgeplay version, update both the URL and the checksum.
+// To change the Bridgeplay version, update all four of these.
 const BRIDGEPLAY_URL: &str =
     "https://github.com/raymondchins/Bridgeplay/releases/download/v0.7.74/Bridgeplay.zip";
 const BRIDGEPLAY_SHA256: &str = "066a1966b709e1b9c91742a073e7ffbd752d2be72e1ae24fee88a4e5fc189988";
 /// The version in that download. An older copy that setup installed is
 /// updated, because 0.7.71 could get stuck before the game's first frame.
 const BRIDGEPLAY_VERSION: &str = "0.7.74";
+/// The app's CFBundleVersion, which goes up by one with every version.
+const BRIDGEPLAY_BUILD: u32 = 91;
 
 /// Matches only apps signed with the Bridgeplay developer's Apple certificate.
 const BRIDGEPLAY_SIGNATURE: &str = "=identifier \"com.bridgeplay.Bridgeplay\" \
@@ -247,7 +249,7 @@ pub fn install(paths: &Paths, approve: impl FnOnce(&str) -> Result<()>) -> Resul
     if let Some(tool) = chosen_tool(paths, GAME_ID)
         && tool != LAUNCHER_TOOL
         && Some(&tool) != default_tool.as_ref()
-        && !tool_is_ready(paths, &tool)
+        && tool_problem(paths, &tool).is_some()
     {
         return Err(format!(
             "Steam is set to run Just Cause 3 with \"{tool}\", which isn't ready to use. \
@@ -623,29 +625,47 @@ fn clone(from: &Path, to: &Path) -> io::Result<()> {
 
 // ---- Bridgeplay ----
 
+/// The names of Bridgeplay's tools start with this.
 const TOOL_PREFIX: &str = "bridgeplay-proton-";
 
-/// Checks that Steam loads Bridgeplay, that Steam's signature is valid, and
-/// that the tool this game will use is ready.
+/// Whether nothing is wrong with Bridgeplay. See `bridgeplay_problem`.
 pub fn bridgeplay_is_set_up(paths: &Paths) -> bool {
+    bridgeplay_problem(paths).is_none()
+}
+
+/// Checks that Steam loads Bridgeplay, that Steam's signature is valid, and
+/// that the tool this game will use is ready. Returns the first problem.
+fn bridgeplay_problem(paths: &Paths) -> Option<String> {
+    steam_problem(paths).or_else(|| {
+        let tool = chosen_tool(paths, GAME_ID)
+            .filter(|tool| tool != LAUNCHER_TOOL)
+            .or_else(|| chosen_tool(paths, "0"));
+        match tool {
+            Some(tool) => tool_problem(paths, &tool),
+            None => Some("Steam has no default compatibility tool".into()),
+        }
+    })
+}
+
+fn steam_problem(paths: &Paths) -> Option<String> {
     let contents = paths.steam_app.join("Contents");
     let dylib = contents.join("MacOS/notproton.dylib");
+    if !dylib.is_file() {
+        return Some("Bridgeplay isn't in the Steam app".into());
+    }
     let loaded = run(Command::new("/usr/bin/plutil")
         .args(["-extract", "LSEnvironment.DYLD_INSERT_LIBRARIES", "raw"])
         .arg(contents.join("Info.plist")));
+    if !loaded.is_ok_and(|loaded| Path::new(loaded.trim_end()) == dylib) {
+        return Some("Steam isn't set to load Bridgeplay".into());
+    }
     // Bridgeplay signs Steam last. If that was interrupted, everything else
     // can look right, but Steam may not open.
-    let signature = run(Command::new(&paths.codesign)
+    run(Command::new(&paths.codesign)
         .arg("--verify")
-        .arg(&paths.steam_app));
-
-    dylib.is_file()
-        && loaded.is_ok_and(|loaded| Path::new(loaded.trim_end()) == dylib)
-        && signature.is_ok()
-        && chosen_tool(paths, GAME_ID)
-            .filter(|tool| tool != LAUNCHER_TOOL)
-            .or_else(|| chosen_tool(paths, "0"))
-            .is_some_and(|tool| tool_is_ready(paths, &tool))
+        .arg(&paths.steam_app))
+    .err()
+    .map(|error| format!("Steam's signature isn't valid: {error}"))
 }
 
 /// The tool Steam uses to run a game, if one is set. "0" is the default for
@@ -671,22 +691,66 @@ fn tool_setting(paths: &Paths, game_id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Checks that the tool is in Steam, and that its copy of Wine can reach
-/// Apple's graphics. These checks follow links, so they fail if the graphics
-/// have moved.
-fn tool_is_ready(paths: &Paths, tool: &str) -> bool {
-    let Some(build) = tool.strip_prefix(TOOL_PREFIX) else {
-        return false;
+/// Checks that Bridgeplay has the tool, and that its copy of Wine is there and
+/// can reach Apple's graphics. These checks follow links, so they fail if the
+/// graphics have moved.
+fn tool_problem(paths: &Paths, tool: &str) -> Option<String> {
+    let Some((build, flavor)) = listed_tool(paths, tool) else {
+        return Some(format!("Bridgeplay doesn't have the tool \"{tool}\""));
     };
-    let steam_tool = paths.steam_dir.join("compatibilitytools.d").join(tool);
+    let script = paths.steam_dir.join("compatibilitytools.d").join(tool);
+    if !script.join("run").is_file() {
+        return Some(format!("\"{tool}\" is missing from Steam"));
+    }
     let wine = paths
         .bridgeplay_data
-        .join(format!("runners/crossover-{build}/CrossOver/lib"));
-    steam_tool.join("run").is_file()
-        && wine.join("notproton-backends/d3dmetal.enabled").is_file()
-        && wine.join("external/D3DMetal.framework").is_dir()
-        && wine.join("external/libd3dshared.dylib").is_file()
-        && wine.join("wine/x86_64-windows/d3d11.dll").is_file()
+        .join(format!("runners/crossover-{build}/CrossOver"));
+    let can_run = |program: &str| is_program(&wine.join(program));
+    // Bridgeplay chooses between these in the same way.
+    let intel = can_run("lib/wine/x86_64-unix/wine")
+        && (can_run("bin/wineserver") || can_run("bin/wineserver-x86"));
+    let arm = flavor == "fex"
+        && can_run("lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine")
+        && can_run("bin/wineserver-arm64");
+    if !intel && !arm {
+        return Some(format!("Wine is missing from {}", wine.display()));
+    }
+    let missing = [
+        "notproton-backends/d3dmetal.enabled",
+        "external/D3DMetal.framework",
+        "external/libd3dshared.dylib",
+        "wine/x86_64-windows/d3d11.dll",
+    ]
+    .map(|file| wine.join("lib").join(file))
+    .into_iter()
+    .find(|path| !path.exists());
+    missing.map(|path| format!("{} is missing", path.display()))
+}
+
+fn is_program(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|file| file.is_file() && file.mode() & 0o111 != 0)
+}
+
+/// Which copy of Wine a tool uses, and its kind, from Bridgeplay's list of its
+/// tools. The copy doesn't always match the tool's name. Steam's own folder can't
+/// say, because Bridgeplay only finishes adding a new tool there when Steam opens.
+/// Like Bridgeplay, this skips lines that aren't complete.
+fn listed_tool(paths: &Paths, tool: &str) -> Option<(String, String)> {
+    let list = fs::read_to_string(paths.bridgeplay_data.join("tools")).ok()?;
+    let is_name = |text: &str| {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || ".-".contains(c);
+        !text.is_empty() && text.chars().all(allowed)
+    };
+    list.lines().find_map(|line| {
+        // Newer versions mark tools that they never choose by themselves.
+        let line = line.strip_suffix("\topt-in").unwrap_or(line);
+        let parts: Vec<_> = line.split('\t').collect();
+        let [name, build, flavor @ ("fex" | "rosetta"), title] = parts[..] else {
+            return None;
+        };
+        (name == tool && is_name(build) && !title.is_empty())
+            .then(|| (build.to_owned(), flavor.to_owned()))
+    })
 }
 
 // ---- The faster launcher ----
@@ -705,7 +769,7 @@ const LAUNCHER_MANIFEST: &str = r#""manifest"
 
 /// The default Bridgeplay tool, which the launcher stands in for.
 pub fn bridgeplay_tool(paths: &Paths) -> Option<String> {
-    chosen_tool(paths, "0").filter(|tool| tool_is_ready(paths, tool))
+    chosen_tool(paths, "0").filter(|tool| tool_problem(paths, tool).is_none())
 }
 
 /// The launcher is a copy of this program, so it needs replacing after an
@@ -878,8 +942,15 @@ fn update_marker(paths: &Paths) -> PathBuf {
     paths.program_dir.join("bridgeplay-update-pending")
 }
 
+/// Steam can also get that version, or a newer one, from Bridgeplay's own window
+/// or another copy of Bridgeplay. Then nothing is left to do.
 fn update_is_pending(paths: &Paths) -> bool {
-    update_marker(paths).exists()
+    // This is "4.0." and the number of the build that Steam has.
+    let in_steam = || {
+        let record = fs::read_to_string(paths.bridgeplay_data.join("dylib.version")).ok()?;
+        record.trim().strip_prefix("4.0.")?.parse::<u32>().ok()
+    };
+    update_marker(paths).exists() && in_steam().is_none_or(|build| build < BRIDGEPLAY_BUILD)
 }
 
 /// Downloads Bridgeplay, checks it, then moves it into our libs folder.
@@ -905,12 +976,12 @@ pub fn install_bridgeplay(paths: &Paths) -> Result<()> {
     })
 }
 
-/// Downloads Apple's graphics into our libs folder, then adds a link to them
-/// where Bridgeplay looks. If there's already a real folder there, Bridgeplay
-/// or the user added it, so leaves it for Bridgeplay to check.
+/// Makes sure Apple's graphics are where Bridgeplay looks for them. Downloads
+/// them into our libs folder and adds a link, unless there's already a folder
+/// there, which is Bridgeplay's to check, or a link to a good copy.
 pub fn install_graphics(paths: &Paths) -> Result<()> {
     let link = paths.bridgeplay_data.join("gptk");
-    if !link.is_symlink() && link.exists() {
+    if link.exists() && (!link.is_symlink() || check_graphics(&link).is_ok()) {
         return Ok(());
     }
 
@@ -1112,20 +1183,56 @@ fn install_rosetta(paths: &Paths) -> Result<()> {
 /// run Windows games. Steam must be closed.
 pub fn set_up_bridgeplay(paths: &Paths) -> Result<()> {
     paths.show("      Adding Bridgeplay to Steam...");
+    add_to_steam(paths)?;
+
+    paths.show("      Installing Wine (about 530 MB)...");
+    let output = run_bridgeplay(paths, &["--setup-winecx"], "WineCX is set up.")?;
+    if !output.contains("Game Porting Toolkit linked") {
+        return Err(format!(
+            "Bridgeplay couldn't use Apple's graphics. Delete {}, then run this again.",
+            paths.bridgeplay_data.join("gptk").display()
+        ));
+    }
+    if let Some(problem) = bridgeplay_problem(paths) {
+        return Err(format!(
+            "Bridgeplay finished, but it still isn't ready: {problem}. Run this again to retry."
+        ));
+    }
+    let _ = fs::remove_file(update_marker(paths));
+    Ok(())
+}
+
+fn add_to_steam(paths: &Paths) -> Result<()> {
     // With "--unattended", Bridgeplay stops if Steam has been opened again,
     // instead of closing it.
     let install = ["--install-into-steam", "--unattended"];
     // Wait up to about ten minutes for permission.
-    for attempt in 1.. {
-        match run_bridgeplay(paths, &install, "installed into Steam.") {
-            Ok(_) => break,
-            Err(error) if !error.contains("App Management") => return Err(error),
-            Err(_) if attempt == 200 => {
-                return Err("Bridgeplay still doesn't have permission to change Steam. \
-                            Run this again when you're ready."
-                    .into());
-            }
-            Err(_) => {}
+    for attempt in 1..=200 {
+        let error = match run_bridgeplay(paths, &install, "installed into Steam.") {
+            Ok(_) => return Ok(()),
+            Err(error) => error,
+        };
+        // Bridgeplay can update itself, and newer versions may only do this in
+        // their own window.
+        if error.contains("Status page") {
+            return Err(format!(
+                "Bridgeplay has updated itself, and now only changes Steam from its own \
+                 window. Open {}, follow its Status page until Steam is ready, quit Steam, \
+                 then run this again.",
+                paths.bridgeplay_app().display()
+            ));
+        }
+        // An older version won't replace what a newer one added.
+        if error.contains("Installation is blocked") {
+            return Err(
+                "Steam was set up by a newer copy of Bridgeplay than this one. Open \
+                        that copy, which may be in your Applications folder, follow its \
+                        Status page until Steam is ready, quit Steam, then run this again."
+                    .into(),
+            );
+        }
+        if !error.contains("App Management") {
+            return Err(error);
         }
         if attempt == 1 {
             paths.show(
@@ -1140,22 +1247,9 @@ pub fn set_up_bridgeplay(paths: &Paths) -> Result<()> {
         }
         thread::sleep(Duration::from_secs(3));
     }
-
-    paths.show("      Installing Wine (about 530 MB)...");
-    let output = run_bridgeplay(paths, &["--setup-winecx"], "WineCX is set up.")?;
-    if !output.contains("Game Porting Toolkit linked") {
-        return Err(format!(
-            "Bridgeplay couldn't use Apple's graphics. Delete {}, then run this again.",
-            paths.bridgeplay_data.join("gptk").display()
-        ));
-    }
-    if !bridgeplay_is_set_up(paths) {
-        return Err("Bridgeplay finished, but something is still missing. \
-                    Run this again to retry."
-            .into());
-    }
-    let _ = fs::remove_file(update_marker(paths));
-    Ok(())
+    Err("Bridgeplay still doesn't have permission to change Steam. \
+         Run this again when you're ready."
+        .into())
 }
 
 /// Runs one of Bridgeplay's setup commands and returns what it prints.
