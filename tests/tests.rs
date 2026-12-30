@@ -551,6 +551,22 @@ fn bridgeplay_checks_the_tool_this_game_uses() {
 }
 
 #[test]
+fn says_which_tool_to_choose_instead_of_arm64() {
+    let mac = FakeMac::new();
+    let tool = "bridgeplay-proton-silicon";
+    mac.set_up_bridgeplay();
+    mac.install_tool(tool);
+    mac.set_tools(&[("0", tool)]);
+    write(
+        &mac.tool_list(),
+        &format!("{tool}\tsilicon\tfex\tBridgeplay ARM64 (FEX)\topt-in\n"),
+    );
+    fs::remove_file(&mac.tool_files(tool)[1]).unwrap();
+    mac.turn_on("newer-in-steam");
+    assert_error(set_up_bridgeplay(&mac.paths), "choose WineCX");
+}
+
+#[test]
 fn bridgeplay_needs_wine_programs_that_can_run() {
     let mac = FakeMac::new();
     mac.set_up_bridgeplay();
@@ -703,9 +719,9 @@ fn explains_what_to_do_if_bridgeplay_needs_its_own_window() {
     for (problem, message) in [
         (
             "only-in-its-window",
-            "libs/Bridgeplay.app, follow its Status page",
+            "libs/Bridgeplay.app. Follow its Status",
         ),
-        ("newer-in-steam", "newer copy of Bridgeplay"),
+        ("newer-in-steam", "Open the newest copy of Bridgeplay"),
     ] {
         let mac = FakeMac::new();
         mac.turn_on(problem);
@@ -1119,10 +1135,13 @@ fn an_unfinished_update_ends_once_steam_has_it() {
         ("", true),
         ("3.5.0", true),
         ("4.0.90", true),
-        ("4.0.91\n", false),
+        ("4.0.91", false),
         ("4.0.100", false),
     ] {
-        write(&mac.paths.bridgeplay_data.join("dylib.version"), in_steam);
+        write(
+            &mac.paths.bridgeplay_data.join("install-build.json"),
+            &format!(r#"{{"version":"{in_steam}","builtAt":1782000000}}"#),
+        );
         let mut asked = false;
         let result = install(&mac.paths, |_| {
             asked = true;

@@ -47,6 +47,8 @@ const BRIDGEPLAY_SIGNATURE: &str = "=identifier \"com.bridgeplay.Bridgeplay\" \
 const GRAPHICS_URL: &str = "https://github.com/raymondchins/Bridgeplay/releases/download/installer/Bridgeplay-Installer.zip";
 const BRIDGEPLAY_PUBLIC_KEY: &str = "KrO6vVqAJozBSnfrLuyhBU/Kfhg8klI8ftl7CQ2sV98=";
 const D3DMETAL: &str = "external/D3DMetal.framework";
+/// The Windows half of Apple's graphics.
+const FORWARDERS: [&str; 4] = ["d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll"];
 
 /// Everything setup uses outside its own code, so tests can replace it.
 pub struct Paths {
@@ -724,7 +726,15 @@ fn tool_problem(paths: &Paths, tool: &str) -> Option<String> {
     .map(|file| wine.join("lib").join(file))
     .into_iter()
     .find(|path| !path.exists());
-    missing.map(|path| format!("{} is missing", path.display()))
+    missing.map(|path| {
+        // Bridgeplay's ARM64 tools never have these.
+        if flavor == "fex" {
+            return format!(
+                "\"{tool}\" doesn't have Apple's graphics, so choose WineCX in Bridgeplay instead"
+            );
+        }
+        format!("{} is missing", path.display())
+    })
 }
 
 fn is_program(path: &Path) -> bool {
@@ -945,10 +955,15 @@ fn update_marker(paths: &Paths) -> PathBuf {
 /// Steam can also get that version, or a newer one, from Bridgeplay's own window
 /// or another copy of Bridgeplay. Then nothing is left to do.
 fn update_is_pending(paths: &Paths) -> bool {
-    // This is "4.0." and the number of the build that Steam has.
+    // Bridgeplay writes this record last. Its version is "4.0." and the number
+    // of the build that Steam has.
     let in_steam = || {
-        let record = fs::read_to_string(paths.bridgeplay_data.join("dylib.version")).ok()?;
-        record.trim().strip_prefix("4.0.")?.parse::<u32>().ok()
+        let record = paths.bridgeplay_data.join("install-build.json");
+        let version = run(Command::new("/usr/bin/plutil")
+            .args(["-extract", "version", "raw"])
+            .arg(record))
+        .ok()?;
+        version.trim().strip_prefix("4.0.")?.parse::<u32>().ok()
     };
     update_marker(paths).exists() && in_steam().is_none_or(|build| build < BRIDGEPLAY_BUILD)
 }
@@ -1051,7 +1066,8 @@ pub fn check_download(data: &[u8], signature: &str) -> Result<()> {
     })
 }
 
-/// Checks that Apple's license is included and Apple's Mac files are unmodified.
+/// Checks that Apple's license is included, Apple's Mac files are unmodified, and
+/// the Windows files that Bridgeplay needs are there.
 fn check_graphics(graphics: &Path) -> Result<()> {
     let signed_by_apple = |file: &str| {
         run(Command::new("/usr/bin/codesign")
@@ -1062,6 +1078,9 @@ fn check_graphics(graphics: &Path) -> Result<()> {
     if graphics.join("License.rtf").is_file()
         && signed_by_apple(D3DMETAL)
         && signed_by_apple("external/libd3dshared.dylib")
+        && FORWARDERS
+            .iter()
+            .all(|file| graphics.join("wine/x86_64-windows").join(file).is_file())
     {
         return Ok(());
     }
@@ -1212,24 +1231,25 @@ fn add_to_steam(paths: &Paths) -> Result<()> {
             Ok(_) => return Ok(()),
             Err(error) => error,
         };
-        // Bridgeplay can update itself, and newer versions may only do this in
-        // their own window.
-        if error.contains("Status page") {
+        // Bridgeplay can update itself, and newer versions sometimes need their
+        // own window for this. An older one won't replace what a newer one added.
+        let copy = if error.contains("Status page") {
+            paths.bridgeplay_app().display().to_string()
+        } else if error.contains("Installation is blocked") {
+            "the newest copy of Bridgeplay on this Mac, which may be in your Applications folder"
+                .into()
+        } else {
+            String::new()
+        };
+        if !copy.is_empty() {
+            let problem = bridgeplay_problem(paths)
+                .map(|problem| format!(" What isn't ready: {problem}."))
+                .unwrap_or_default();
             return Err(format!(
-                "Bridgeplay has updated itself, and now only changes Steam from its own \
-                 window. Open {}, follow its Status page until Steam is ready, quit Steam, \
-                 then run this again.",
-                paths.bridgeplay_app().display()
+                "Bridgeplay can't change Steam from here. Open {copy}. Follow its Status \
+                 page until Steam is ready, quit Steam, then run this again.{problem} \
+                 Bridgeplay said: {error}"
             ));
-        }
-        // An older version won't replace what a newer one added.
-        if error.contains("Installation is blocked") {
-            return Err(
-                "Steam was set up by a newer copy of Bridgeplay than this one. Open \
-                        that copy, which may be in your Applications folder, follow its \
-                        Status page until Steam is ready, quit Steam, then run this again."
-                    .into(),
-            );
         }
         if !error.contains("App Management") {
             return Err(error);
