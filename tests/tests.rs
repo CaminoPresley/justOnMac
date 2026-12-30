@@ -31,20 +31,24 @@ cd "$(dirname "$0")"
 echo "$*" >> opened
 case "$*" in
 *steam://exit) rm -f steam-is-open ;;
-*"--install-into-steam --unattended")
+*"--install-into-steam --unattended -AppleLanguages (en)")
     if [ -e needs-permission ]; then
         rm needs-permission
         echo "Allow your terminal app in Settings > App Management." >> "$7"
     elif [ -e cannot-open ]; then
         echo "The application cannot be opened." >&2
         exit 1
+    elif [ -e only-in-its-window ]; then
+        echo "Open Bridgeplay and install from the Status page." >> "$7"
+    elif [ -e newer-in-steam ]; then
+        echo "Installation is blocked. Use the Bridgeplay app that installed this build." >> "$7"
     elif [ -e install-fails ]; then
         echo "The disk is full." >> "$7"
     else
         # The last character of the first line is cut off.
         printf 'Downloading \302\nBridgeplay 0.7.71 (88) installed into Steam.\n' >> "$5"
     fi ;;
-*--setup-winecx)
+*"--setup-winecx -AppleLanguages (en)")
     [ -e no-graphics ] || echo "Game Porting Toolkit linked from here." >> "$5"
     touch Steam.app/Contents/MacOS/notproton.dylib
     echo "WineCX is set up." >> "$5" ;;
@@ -137,26 +141,42 @@ impl FakeMac {
         write(&self.paths.steam_app.join("Contents/Info.plist"), &plist);
     }
 
+    /// Adds a tool, as Bridgeplay's setup does.
     fn install_tool(&self, tool: &str) {
         for file in self.tool_files(tool) {
-            write(&file, "");
+            write_script(&file, "");
         }
+        write_script(&self.steam_script(tool), "");
+        let list = fs::read_to_string(self.tool_list()).unwrap_or_default();
+        let line = format!("{tool}\t{}\trosetta\tWineCX (D3DMetal)\n", build_of(tool));
+        write(&self.tool_list(), &(list + &line));
+    }
+
+    /// Bridgeplay's setup adds this too. The rest of the tool's folder only
+    /// comes when Steam opens.
+    fn steam_script(&self, tool: &str) -> PathBuf {
+        let tools = self.steam().join("compatibilitytools.d");
+        tools.join(tool).join("run")
+    }
+
+    /// Bridgeplay's list of its tools.
+    fn tool_list(&self) -> PathBuf {
+        self.paths.bridgeplay_data.join("tools")
     }
 
     /// Every file a tool needs.
-    fn tool_files(&self, tool: &str) -> [PathBuf; 5] {
-        let steam_tool = self.steam().join("compatibilitytools.d").join(tool);
-        let build = tool.strip_prefix("bridgeplay-proton-").unwrap();
-        let wine = self
-            .paths
-            .bridgeplay_data
-            .join(format!("runners/crossover-{build}/CrossOver/lib"));
+    fn tool_files(&self, tool: &str) -> [PathBuf; 6] {
+        let build = build_of(tool);
+        let folder = format!("runners/crossover-{build}/CrossOver");
+        let folder = self.paths.bridgeplay_data.join(folder);
+        let wine = folder.join("lib");
         [
-            steam_tool.join("run"),
+            wine.join("wine/x86_64-unix/wine"),
             wine.join("notproton-backends/d3dmetal.enabled"),
             wine.join("external/D3DMetal.framework/D3DMetal"),
             wine.join("external/libd3dshared.dylib"),
             wine.join("wine/x86_64-windows/d3d11.dll"),
+            folder.join("bin/wineserver"),
         ]
     }
 
@@ -204,6 +224,15 @@ impl Drop for FakeMac {
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
+}
+
+/// The copy of Wine that a tool uses. As in Bridgeplay, the name of the older
+/// tool doesn't include all of it.
+fn build_of(tool: &str) -> &str {
+    match tool.strip_prefix("bridgeplay-proton-").unwrap() {
+        "winecx" => "winecx-11.15",
+        build => build,
+    }
 }
 
 fn write_script(path: &Path, script: &str) {
@@ -443,7 +472,8 @@ fn bridgeplay_needs_every_part_to_be_set_up() {
     mac.set_up_bridgeplay();
     assert!(bridgeplay_is_set_up(&mac.paths));
 
-    for file in mac.tool_files(TOOL).iter().chain([&mac.dylib()]) {
+    let others = [mac.dylib(), mac.tool_list(), mac.steam_script(TOOL)];
+    for file in mac.tool_files(TOOL).iter().chain(&others) {
         // The framework is a folder, so remove all of it.
         if file.ends_with("D3DMetal") {
             fs::remove_dir_all(file.parent().unwrap()).unwrap();
@@ -467,6 +497,12 @@ fn bridgeplay_needs_every_part_to_be_set_up() {
     mac.turn_on("broken-signature");
     assert!(!bridgeplay_is_set_up(&mac.paths));
     fs::remove_file(mac.home.join("broken-signature")).unwrap();
+
+    // A macOS update can remove Rosetta.
+    fs::remove_file(&mac.paths.rosetta).unwrap();
+    assert!(!bridgeplay_is_set_up(&mac.paths));
+    write(&mac.paths.rosetta, "");
+    assert!(bridgeplay_is_set_up(&mac.paths));
 
     // The config file may still be being written.
     write(
@@ -492,10 +528,61 @@ fn bridgeplay_checks_the_tool_this_game_uses() {
     assert!(bridgeplay_is_set_up(&mac.paths));
 
     // A different tool is fine if it's ready.
-    let other = "bridgeplay-proton-other";
+    let other = "bridgeplay-proton-winecx";
     mac.install_tool(other);
     mac.set_tools(&[("0", TOOL), ("225540", other)]);
     assert!(bridgeplay_is_set_up(&mac.paths));
+
+    // Newer versions of Bridgeplay mark some of their tools.
+    let line = format!("{other}\twinecx-11.15\trosetta\tWineCX");
+    write(&mac.tool_list(), &format!("{line}\topt-in\n"));
+    assert!(bridgeplay_is_set_up(&mac.paths));
+
+    // Bridgeplay has to list it with a copy of Wine that's there.
+    for line in [
+        String::new(),
+        other.into(),
+        format!("{other}\t"),
+        // Bridgeplay skips lines without all four parts.
+        format!("{other}\twinecx-11.15"),
+        format!("{other}\twinecx-11.15\trosetta\t"),
+        format!("{line}\tother"),
+        format!("{other}\twinecx-11.15\tother\tWineCX"),
+        format!("{other}\twinecx-1\trosetta\tWineCX"),
+        format!("{other}\t../crossover-winecx-11.15\trosetta\tWineCX"),
+    ] {
+        write(&mac.tool_list(), &line);
+        assert!(!bridgeplay_is_set_up(&mac.paths), "{line:?}");
+    }
+}
+
+#[test]
+fn says_which_tool_to_choose_instead_of_arm64() {
+    let mac = FakeMac::new();
+    let tool = "bridgeplay-proton-silicon";
+    mac.set_up_bridgeplay();
+    mac.install_tool(tool);
+    mac.set_tools(&[("0", tool)]);
+    write(
+        &mac.tool_list(),
+        &format!("{tool}\tsilicon\tfex\tBridgeplay ARM64 (FEX)\topt-in\n"),
+    );
+    fs::remove_file(&mac.tool_files(tool)[1]).unwrap();
+    mac.turn_on("newer-in-steam");
+    assert_error(set_up_bridgeplay(&mac.paths), "choose WineCX");
+}
+
+#[test]
+fn bridgeplay_needs_wine_programs_that_can_run() {
+    let mac = FakeMac::new();
+    mac.set_up_bridgeplay();
+    for index in [0, 5] {
+        let program = &mac.tool_files(TOOL)[index];
+        fs::set_permissions(program, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_error(set_up_bridgeplay(&mac.paths), "Wine is missing");
+        mac.install_tool(TOOL);
+        assert!(bridgeplay_is_set_up(&mac.paths));
+    }
 }
 
 #[test]
@@ -613,11 +700,11 @@ fn sets_up_bridgeplay_after_waiting_for_permission() {
     let opened = mac.opened();
     let opened: Vec<_> = opened.lines().collect();
     assert_eq!(opened.len(), 4, "{opened:?}");
-    let install = "Bridgeplay.app --args --install-into-steam --unattended";
+    let install = "Bridgeplay.app --args --install-into-steam --unattended -AppleLanguages (en)";
     assert!(opened[0].ends_with(install));
     assert!(opened[1].ends_with("?Privacy_AppBundles"));
     assert!(opened[2].ends_with(install));
-    assert!(opened[3].ends_with("--setup-winecx"));
+    assert!(opened[3].contains(" --args --setup-winecx "));
 }
 
 #[test]
@@ -634,11 +721,30 @@ fn reports_bridgeplay_errors_and_stops() {
 }
 
 #[test]
+fn explains_what_to_do_if_bridgeplay_needs_its_own_window() {
+    for (problem, message) in [
+        (
+            "only-in-its-window",
+            "libs/Bridgeplay.app. Follow its Status",
+        ),
+        ("newer-in-steam", "Open the newest copy of Bridgeplay"),
+    ] {
+        let mac = FakeMac::new();
+        mac.turn_on(problem);
+        assert_error(set_up_bridgeplay(&mac.paths), message);
+        assert_eq!(mac.opened().lines().count(), 1);
+    }
+}
+
+#[test]
 fn checks_that_bridgeplay_really_finished() {
     // It says it worked, but the rest of its setup is missing.
     let mac = FakeMac::new();
     fs::create_dir_all(mac.dylib().parent().unwrap()).unwrap();
-    assert_error(set_up_bridgeplay(&mac.paths), "still missing");
+    assert_error(
+        set_up_bridgeplay(&mac.paths),
+        "isn't set to load Bridgeplay",
+    );
 
     // It isn't using Apple's graphics.
     let mac = FakeMac::new();
@@ -1010,6 +1116,54 @@ fn sets_up_the_launcher_and_replaces_old_versions() {
     assert!(!launcher_is_set_up(&mac.paths));
     set_up_launcher(&mac.paths).unwrap();
     assert!(launcher_is_set_up(&mac.paths));
+}
+
+#[test]
+fn the_launcher_uses_only_a_default_tool_that_is_ready() {
+    let mac = FakeMac::new();
+    assert_eq!(bridgeplay_tool(&mac.paths), None);
+    mac.set_up_bridgeplay();
+    mac.set_tools(&[("0", TOOL), ("225540", LAUNCHER_TOOL)]);
+    assert_eq!(bridgeplay_tool(&mac.paths).as_deref(), Some(TOOL));
+    fs::remove_file(mac.steam_script(TOOL)).unwrap();
+    assert_eq!(bridgeplay_tool(&mac.paths), None);
+}
+
+#[test]
+fn an_unfinished_update_ends_once_steam_has_it() {
+    let mac = FakeMac::new();
+    install_game(mac.steam());
+    mac.set_up_bridgeplay();
+    set_up_launcher(&mac.paths).unwrap();
+    write(&mac.paths.program_dir.join("bridgeplay-update-pending"), "");
+    // Build 91 is the version that setup downloads.
+    for (in_steam, is_pending) in [
+        ("", true),
+        ("3.5.0", true),
+        ("4.0.90", true),
+        ("4.0.91", false),
+        ("4.0.100", false),
+    ] {
+        write(
+            &mac.paths.bridgeplay_data.join("install-build.json"),
+            &format!(r#"{{"version":"{in_steam}","builtAt":1782000000}}"#),
+        );
+        let mut asked = false;
+        let result = install(&mac.paths, |_| {
+            asked = true;
+            Err("stop".into())
+        });
+        assert_eq!(asked, is_pending, "{in_steam:?}");
+        assert_eq!(result.is_err(), is_pending, "{in_steam:?}");
+    }
+
+    // If installing stopped partway, only our own version can be finished.
+    fs::remove_file(mac.paths.bridgeplay_data.join("install-build.json")).unwrap();
+    for (started, is_pending) in [("4.0.91\n", true), ("4.0.99\n", false)] {
+        write(&mac.paths.bridgeplay_data.join("dylib.version"), started);
+        let result = install(&mac.paths, |_| Err("stop".into()));
+        assert_eq!(result.is_err(), is_pending, "{started:?}");
+    }
 }
 
 #[test]
@@ -3092,7 +3246,7 @@ fn lists_every_change_and_mentions_rosetta_only_if_needed() {
     fs::create_dir_all(&mac.paths.steam_app).unwrap();
     let list = || install(&mac.paths, |changes| Err(changes.into())).unwrap_err();
 
-    let license = mac.paths.program_dir.join("libs/gptk/License.rtf");
+    let license = mac.paths.bridgeplay_data.join("gptk/License.rtf");
     assert!(list().contains(license.to_str().unwrap()));
     assert!(!list().contains("Rosetta"));
     fs::remove_file(&mac.paths.rosetta).unwrap();

@@ -13,6 +13,13 @@ use just_on_mac::{
 /// they have to come with every copy. Created by tools/licenses.sh.
 const LICENSES: &[u8] = include_bytes!("../licenses.html");
 
+const HELP: &str = "\
+justOnMac sets up the Windows version of Just Cause 3 in Steam on this Mac.
+
+  justOnMac             set up or repair the game, asking before any change
+  justOnMac --licenses  show the licenses of the code in this program
+";
+
 fn main() -> ExitCode {
     // Steam starts the game with a copy of this program.
     if let Some(tool) = env::current_exe()
@@ -27,11 +34,8 @@ fn main() -> ExitCode {
             }
         };
     }
-    if env::args().nth(1).as_deref() == Some("--licenses") {
-        return match io::stdout().write_all(LICENSES) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        };
+    if let Some(option) = env::args().nth(1) {
+        return use_option(&option);
     }
 
     // The app and the Terminal version are the same program. Finder opens the
@@ -44,6 +48,22 @@ fn main() -> ExitCode {
         window::run(use_window);
     }
     use_terminal()
+}
+
+fn use_option(option: &str) -> ExitCode {
+    let text = match option {
+        "--licenses" => LICENSES,
+        "--help" | "-h" => HELP.as_bytes(),
+        // Don't start setup if someone expected something else.
+        _ => {
+            eprintln!("There's no option {option:?}.\n\n{HELP}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match io::stdout().write_all(text) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
 }
 
 fn use_terminal() -> ExitCode {
