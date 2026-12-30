@@ -102,7 +102,7 @@ impl Paths {
             apple_silicon,
             macos: macos.trim().to_owned(),
             steam_dir: support.join("Steam"),
-            steam_app: "/Applications/Steam.app".into(),
+            steam_app: steam_app(),
             shortcut: home.join("Applications/Just Cause 3.app"),
             bridgeplay_data: support.join("bridgeplay"),
             program_dir,
@@ -134,6 +134,20 @@ impl Paths {
             None => println!("{message}"),
         }
     }
+}
+
+/// The copy of Steam that Bridgeplay changes. The user can choose another one in
+/// Bridgeplay's window.
+fn steam_app() -> PathBuf {
+    run(Command::new("/usr/bin/defaults").args([
+        "read",
+        "com.bridgeplay.Bridgeplay",
+        "steamAppPath",
+    ]))
+    .map(|path| PathBuf::from(path.trim_end()))
+    .ok()
+    .filter(|path| path.is_dir())
+    .unwrap_or_else(|| "/Applications/Steam.app".into())
 }
 
 /// Chooses where this program saves files. In the project, that's the program
@@ -342,7 +356,7 @@ fn changes(
     has_windows_setting: bool,
     needs_launcher: bool,
 ) -> String {
-    let license = paths.program_dir.join("libs/gptk/License.rtf");
+    let license = paths.bridgeplay_data.join("gptk/License.rtf");
     let mut changes = "- Close Steam. Finish any other Steam downloads and games first.".to_owned();
     if needs_bridgeplay {
         changes += &format!(
@@ -638,7 +652,8 @@ pub fn bridgeplay_is_set_up(paths: &Paths) -> bool {
 /// Checks that Steam loads Bridgeplay, that Steam's signature is valid, and
 /// that the tool this game will use is ready. Returns the first problem.
 fn bridgeplay_problem(paths: &Paths) -> Option<String> {
-    steam_problem(paths).or_else(|| {
+    let steam = steam_problem(paths).or_else(|| rosetta_problem(paths));
+    steam.or_else(|| {
         let tool = chosen_tool(paths, GAME_ID)
             .filter(|tool| tool != LAUNCHER_TOOL)
             .or_else(|| chosen_tool(paths, "0"));
@@ -647,6 +662,11 @@ fn bridgeplay_problem(paths: &Paths) -> Option<String> {
             None => Some("Steam has no default compatibility tool".into()),
         }
     })
+}
+
+/// A macOS update can remove Rosetta, which Bridgeplay's Wine needs.
+fn rosetta_problem(paths: &Paths) -> Option<String> {
+    (!paths.rosetta.exists()).then(|| "Apple's Rosetta isn't installed".into())
 }
 
 fn steam_problem(paths: &Paths) -> Option<String> {
@@ -955,17 +975,22 @@ fn update_marker(paths: &Paths) -> PathBuf {
 /// Steam can also get that version, or a newer one, from Bridgeplay's own window
 /// or another copy of Bridgeplay. Then nothing is left to do.
 fn update_is_pending(paths: &Paths) -> bool {
-    // Bridgeplay writes this record last. Its version is "4.0." and the number
-    // of the build that Steam has.
-    let in_steam = || {
+    // A version is "4.0." and the number of the build that Steam has.
+    let build = |version: &str| version.trim().strip_prefix("4.0.")?.parse::<u32>().ok();
+    // Bridgeplay writes this record last, so our own version is finished if it's here.
+    let finished = || {
         let record = paths.bridgeplay_data.join("install-build.json");
         let version = run(Command::new("/usr/bin/plutil")
             .args(["-extract", "version", "raw"])
-            .arg(record))
-        .ok()?;
-        version.trim().strip_prefix("4.0.")?.parse::<u32>().ok()
+            .arg(record));
+        build(&version.ok()?)
     };
-    update_marker(paths).exists() && in_steam().is_none_or(|build| build < BRIDGEPLAY_BUILD)
+    // It writes this one first. Even if a newer version didn't finish, Bridgeplay
+    // refuses to replace it with ours.
+    let started = || build(&fs::read_to_string(paths.bridgeplay_data.join("dylib.version")).ok()?);
+    update_marker(paths).exists()
+        && finished().is_none_or(|build| build < BRIDGEPLAY_BUILD)
+        && started().is_none_or(|build| build <= BRIDGEPLAY_BUILD)
 }
 
 /// Downloads Bridgeplay, checks it, then moves it into our libs folder.
@@ -1296,6 +1321,8 @@ fn run_bridgeplay(paths: &Paths, command: &[&str], finished: &str) -> Result<Str
         .arg(paths.bridgeplay_app())
         .arg("--args")
         .args(command)
+        // Newer versions translate one of the messages that we look for.
+        .args(["-AppleLanguages", "(en)"])
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("Could not open Bridgeplay: {error}"))?;

@@ -31,7 +31,7 @@ cd "$(dirname "$0")"
 echo "$*" >> opened
 case "$*" in
 *steam://exit) rm -f steam-is-open ;;
-*"--install-into-steam --unattended")
+*"--install-into-steam --unattended -AppleLanguages (en)")
     if [ -e needs-permission ]; then
         rm needs-permission
         echo "Allow your terminal app in Settings > App Management." >> "$7"
@@ -48,7 +48,7 @@ case "$*" in
         # The last character of the first line is cut off.
         printf 'Downloading \302\nBridgeplay 0.7.71 (88) installed into Steam.\n' >> "$5"
     fi ;;
-*--setup-winecx)
+*"--setup-winecx -AppleLanguages (en)")
     [ -e no-graphics ] || echo "Game Porting Toolkit linked from here." >> "$5"
     touch Steam.app/Contents/MacOS/notproton.dylib
     echo "WineCX is set up." >> "$5" ;;
@@ -498,6 +498,12 @@ fn bridgeplay_needs_every_part_to_be_set_up() {
     assert!(!bridgeplay_is_set_up(&mac.paths));
     fs::remove_file(mac.home.join("broken-signature")).unwrap();
 
+    // A macOS update can remove Rosetta.
+    fs::remove_file(&mac.paths.rosetta).unwrap();
+    assert!(!bridgeplay_is_set_up(&mac.paths));
+    write(&mac.paths.rosetta, "");
+    assert!(bridgeplay_is_set_up(&mac.paths));
+
     // The config file may still be being written.
     write(
         &mac.steam().join("config/config.vdf"),
@@ -694,11 +700,11 @@ fn sets_up_bridgeplay_after_waiting_for_permission() {
     let opened = mac.opened();
     let opened: Vec<_> = opened.lines().collect();
     assert_eq!(opened.len(), 4, "{opened:?}");
-    let install = "Bridgeplay.app --args --install-into-steam --unattended";
+    let install = "Bridgeplay.app --args --install-into-steam --unattended -AppleLanguages (en)";
     assert!(opened[0].ends_with(install));
     assert!(opened[1].ends_with("?Privacy_AppBundles"));
     assert!(opened[2].ends_with(install));
-    assert!(opened[3].ends_with("--setup-winecx"));
+    assert!(opened[3].contains(" --args --setup-winecx "));
 }
 
 #[test]
@@ -1149,6 +1155,14 @@ fn an_unfinished_update_ends_once_steam_has_it() {
         });
         assert_eq!(asked, is_pending, "{in_steam:?}");
         assert_eq!(result.is_err(), is_pending, "{in_steam:?}");
+    }
+
+    // If installing stopped partway, only our own version can be finished.
+    fs::remove_file(mac.paths.bridgeplay_data.join("install-build.json")).unwrap();
+    for (started, is_pending) in [("4.0.91\n", true), ("4.0.99\n", false)] {
+        write(&mac.paths.bridgeplay_data.join("dylib.version"), started);
+        let result = install(&mac.paths, |_| Err("stop".into()));
+        assert_eq!(result.is_err(), is_pending, "{started:?}");
     }
 }
 
@@ -3232,7 +3246,7 @@ fn lists_every_change_and_mentions_rosetta_only_if_needed() {
     fs::create_dir_all(&mac.paths.steam_app).unwrap();
     let list = || install(&mac.paths, |changes| Err(changes.into())).unwrap_err();
 
-    let license = mac.paths.program_dir.join("libs/gptk/License.rtf");
+    let license = mac.paths.bridgeplay_data.join("gptk/License.rtf");
     assert!(list().contains(license.to_str().unwrap()));
     assert!(!list().contains("Rosetta"));
     fs::remove_file(&mac.paths.rosetta).unwrap();

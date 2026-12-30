@@ -60,7 +60,7 @@ unzip it if needed, and open it. If macOS blocks it and you trust it, click
 /bin/bash -c "$(curl -fsSL https://github.com/JosiahHands/justOnMac/releases/latest/download/install.sh)"
 ```
 
-Both ask before changing anything. They turn off the Windows setting from step
+Both ask before setting anything up. They turn off the Windows setting from step
 1, because Bridgeplay needs Steam to know it's on a Mac. If the settings page
 opens, turn on **Bridgeplay** under **App Management**. If a Steam update breaks
 the game, quit Steam and use either option again. Keep the `~/justOnMac`
